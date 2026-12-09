@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+
+# Node / Frontend
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+
+# Environment & Secrets
+.env
+.env.local
+
+# Generated runtime data (recreated by scripts/seed_dataset.py)
+data/
+!data/.gitkeep
+
+# OS
+.DS_Store
+Thumbs.db

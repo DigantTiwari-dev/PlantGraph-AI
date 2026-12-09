@@ -1,0 +1,152 @@
+{
+  "plant_id": "PLANT-01",
+  "plant_name": "Demo Water Treatment Plant",
+  "equipment": [
+    {
+      "tag": "T-101",
+      "name": "Raw Water Storage Tank",
+      "type": "Tank",
+      "area": "Water Treatment",
+      "capacity_m3": 500,
+      "status": "Operational",
+      "manufacturer": "AquaWorks",
+      "source_document": "tank_datasheet_T101.txt"
+    },
+    {
+      "tag": "P-101",
+      "name": "Transfer Pump A",
+      "type": "Pump",
+      "area": "Water Treatment",
+      "capacity_m3_hr": 120,
+      "pressure_bar": 10,
+      "status": "Operational",
+      "manufacturer": "FlowTech",
+      "source_document": "pump_datasheet_P101.txt"
+    },
+    {
+      "tag": "P-102",
+      "name": "Transfer Pump B",
+      "type": "Pump",
+      "area": "Water Treatment",
+      "capacity_m3_hr": 100,
+      "pressure_bar": 9,
+      "status": "Operational",
+      "manufacturer": "FlowTech",
+      "source_document": "pump_datasheet_P102.txt"
+    },
+    {
+      "tag": "V-101",
+      "name": "Discharge Isolation Valve",
+      "type": "Valve",
+      "area": "Water Treatment",
+      "size_in": 6,
+      "status": "Operational",
+      "manufacturer": "ValvePro",
+      "source_document": "valve_datasheet_V101.txt"
+    },
+    {
+      "tag": "F-101",
+      "name": "Inline Filter",
+      "type": "Filter",
+      "area": "Water Treatment",
+      "flow_capacity_m3_hr": 150,
+      "status": "Operational",
+      "manufacturer": "ClearFlow",
+      "source_document": "filter_datasheet_F101.txt"
+    },
+    {
+      "tag": "TK-201",
+      "name": "Chemical Storage Tank",
+      "type": "Tank",
+      "area": "Chemical Dosing",
+      "capacity_m3": 80,
+      "status": "Operational",
+      "manufacturer": "AquaWorks",
+      "source_document": "tank_datasheet_TK201.txt"
+    },
+    {
+      "tag": "P-201",
+      "name": "Chemical Dosing Pump",
+      "type": "Pump",
+      "area": "Chemical Dosing",
+      "capacity_l_hr": 250,
+      "pressure_bar": 6,
+      "status": "Operational",
+      "manufacturer": "DoseMaster",
+      "source_document": "pump_datasheet_P201.txt"
+    }
+  ],
+  "relationships": [
+    {
+      "source": "T-101",
+      "target": "P-101",
+      "type": "FEEDS",
+      "line_tag": "L-101"
+    },
+    {
+      "source": "T-101",
+      "target": "P-102",
+      "type": "FEEDS",
+      "line_tag": "L-102"
+    },
+    {
+      "source": "P-101",
+      "target": "F-101",
+      "type": "DISCHARGES_TO",
+      "line_tag": "L-103"
+    },
+    {
+      "source": "P-102",
+      "target": "F-101",
+      "type": "DISCHARGES_TO",
+      "line_tag": "L-104"
+    },
+    {
+      "source": "F-101",
+      "target": "V-101",
+      "type": "CONNECTED_TO",
+      "line_tag": "L-105"
+    },
+    {
+      "source": "TK-201",
+      "target": "P-201",
+      "type": "FEEDS",
+      "line_tag": "L-201"
+    }
+  ],
+  "maintenance_records": [
+    {
+      "record_id": "M-0001",
+      "equipment_tag": "P-101",
+      "date": "2026-11-18",
+      "issue": "Elevated vibration observed at bearing housing",
+      "severity": "High",
+      "status": "Open",
+      "recommended_action": "Inspect bearings and alignment; verify vibration readings",
+      "source_document": "maintenance_report_nov2026.txt",
+      "page": 2
+    },
+    {
+      "record_id": "M-0002",
+      "equipment_tag": "P-102",
+      "date": "2026-11-20",
+      "issue": "Routine inspection completed; no abnormality found",
+      "severity": "Low",
+      "status": "Closed",
+      "recommended_action": "Continue routine monitoring",
+      "source_document": "maintenance_report_nov2026.txt",
+      "page": 3
+    },
+    {
+      "record_id": "M-0003",
+      "equipment_tag": "P-201",
+      "date": "2026-11-22",
+      "issue": "Seal leakage detected during inspection",
+      "severity": "Medium",
+      "status": "Open",
+      "recommended_action": "Schedule seal replacement and inspect coupling",
+      "source_document": "maintenance_report_nov2026.txt",
+      "page": 4
+    }
+  ]
+}

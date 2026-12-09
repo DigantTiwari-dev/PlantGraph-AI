@@ -1,0 +1,8 @@
+DOCUMENT: DS-P102
+Equipment: P-102
+Description: Transfer Pump B
+Type: Centrifugal pump
+Rated flow: 100 m3/hr
+Rated discharge pressure: 9 bar
+Manufacturer: FlowTech
+Plant: PLANT-01

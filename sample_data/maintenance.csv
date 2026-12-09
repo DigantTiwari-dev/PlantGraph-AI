@@ -1,0 +1,4 @@
+record_id,equipment_tag,date,issue,severity,status,recommended_action,source_document,page
+M-0001,P-101,2026-11-18,Elevated vibration observed at bearing housing,High,Open,Inspect bearings and alignment; verify vibration readings,maintenance_report_nov2026.txt,2
+M-0002,P-102,2026-11-20,Routine inspection completed; no abnormality found,Low,Closed,Continue routine monitoring,maintenance_report_nov2026.txt,3
+M-0003,P-201,2026-11-22,Seal leakage detected during inspection,Medium,Open,Schedule seal replacement and inspect coupling,maintenance_report_nov2026.txt,4

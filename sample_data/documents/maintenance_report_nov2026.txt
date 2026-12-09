@@ -1,0 +1,20 @@
+DOCUMENT: MR-PLANT01-2026-11
+Plant: PLANT-01 | Reporting period: November 2026
+
+Page 2
+Equipment: P-101 | Date: 2026-11-18
+Finding: Elevated vibration observed at bearing housing.
+Severity: High | Status: Open
+Recommended action: Inspect bearings and alignment; verify vibration readings.
+
+Page 3
+Equipment: P-102 | Date: 2026-11-20
+Finding: Routine inspection completed; no abnormality found.
+Severity: Low | Status: Closed
+Recommended action: Continue routine monitoring.
+
+Page 4
+Equipment: P-201 | Date: 2026-11-22
+Finding: Seal leakage detected during inspection.
+Severity: Medium | Status: Open
+Recommended action: Schedule seal replacement and inspect coupling.

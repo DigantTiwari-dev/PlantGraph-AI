@@ -1,0 +1,6 @@
+DOCUMENT: DS-T101
+Equipment: T-101
+Description: Raw Water Storage Tank
+Capacity: 500 m3
+Manufacturer: AquaWorks
+Plant: PLANT-01

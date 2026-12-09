@@ -1,0 +1,19 @@
+DOCUMENT: P&ID-PLANT01-001
+PLANT: PLANT-01 | TITLE: Raw Water Transfer System | REVISION: A
+SYNTHETIC TRAINING DOCUMENT
+
+Equipment:
+T-101 - Raw Water Storage Tank
+P-101 - Transfer Pump A
+P-102 - Transfer Pump B
+F-101 - Inline Filter
+V-101 - Discharge Isolation Valve
+
+Connections:
+T-101 feeds P-101 through line L-101.
+T-101 feeds P-102 through line L-102.
+P-101 discharges to F-101 through line L-103.
+P-102 discharges to F-101 through line L-104.
+F-101 connects to V-101 through line L-105.
+
+This simplified synthetic process description is not an engineering drawing for operational use.

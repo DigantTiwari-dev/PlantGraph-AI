@@ -1,0 +1,8 @@
+tag,name,type,area,capacity_m3,status,manufacturer,source_document,capacity_m3_hr,pressure_bar,size_in,flow_capacity_m3_hr,capacity_l_hr
+T-101,Raw Water Storage Tank,Tank,Water Treatment,500,Operational,AquaWorks,tank_datasheet_T101.txt,,,,,
+P-101,Transfer Pump A,Pump,Water Treatment,,Operational,FlowTech,pump_datasheet_P101.txt,120,10,,,
+P-102,Transfer Pump B,Pump,Water Treatment,,Operational,FlowTech,pump_datasheet_P102.txt,100,9,,,
+V-101,Discharge Isolation Valve,Valve,Water Treatment,,Operational,ValvePro,valve_datasheet_V101.txt,,,6,,
+F-101,Inline Filter,Filter,Water Treatment,,Operational,ClearFlow,filter_datasheet_F101.txt,,,,150,
+TK-201,Chemical Storage Tank,Tank,Chemical Dosing,80,Operational,AquaWorks,tank_datasheet_TK201.txt,,,,,
+P-201,Chemical Dosing Pump,Pump,Chemical Dosing,,Operational,DoseMaster,pump_datasheet_P201.txt,,6,,,250
