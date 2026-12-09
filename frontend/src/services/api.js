@@ -100,6 +100,14 @@ export async function fetchEquipmentDetail(equipmentId) {
   return data
 }
 
+export async function fetchEquipmentConnections(equipmentId, depth = 1) {
+  const { data } = await api.get(
+    `/api/equipment/${encodeURIComponent(equipmentId)}/connections`,
+    { params: { depth } }
+  )
+  return data
+}
+
 export async function fetchGraph(options = {}) {
   const {
     include_documents = true,
@@ -120,8 +128,53 @@ export async function fetchGraphPath(source, target) {
   return data
 }
 
-export async function queryAgent(question) {
-  const { data } = await api.post('/api/agent/query', { question })
+export async function queryAgent(question, threadId = null) {
+  const payload = threadId ? { question, thread_id: threadId } : { question }
+  const { data } = await api.post('/api/agent/query', payload)
+  return data
+}
+
+export async function fetchAgentThreads() {
+  const { data } = await api.get('/api/agent/threads')
+  return data
+}
+
+export async function fetchThreadHistory(threadId) {
+  const { data } = await api.get(`/api/agent/threads/${encodeURIComponent(threadId)}`)
+  return data
+}
+
+export async function deleteAgentThread(threadId) {
+  const { data } = await api.delete(`/api/agent/threads/${encodeURIComponent(threadId)}`)
+  return data
+}
+
+export async function reclassifyDocument(documentId, documentType) {
+  const { data } = await api.post(
+    `/api/documents/${encodeURIComponent(documentId)}/reclassify`,
+    null,
+    { params: { document_type: documentType } }
+  )
+  return data
+}
+
+export async function fetchMemories(filters = {}) {
+  const { data } = await api.get('/api/memory', { params: filters })
+  return data
+}
+
+export async function createMemory(payload) {
+  const { data } = await api.post('/api/memory', payload)
+  return data
+}
+
+export async function updateMemory(memoryId, payload) {
+  const { data } = await api.patch(`/api/memory/${encodeURIComponent(memoryId)}`, payload)
+  return data
+}
+
+export async function deleteMemory(memoryId) {
+  const { data } = await api.delete(`/api/memory/${encodeURIComponent(memoryId)}`)
   return data
 }
 
@@ -174,6 +227,36 @@ export async function rejectDocument(documentId) {
 
 export async function fetchMaintenance(filters = {}) {
   const { data } = await api.get('/api/maintenance', { params: filters })
+  return data
+}
+
+export async function fetchRecords(filters = {}) {
+  const { data } = await api.get('/api/records', { params: filters })
+  return data
+}
+
+export async function analyzeRecordsImpact(payload) {
+  const { data } = await api.post('/api/records/impact', payload)
+  return data
+}
+
+export async function stageRecordAction(payload) {
+  const { data } = await api.post('/api/records/stage-action', payload)
+  return data
+}
+
+export async function executeRecordAction(payload) {
+  const { data } = await api.post('/api/records/execute-action', payload)
+  return data
+}
+
+export async function confirmAgentAction(payload) {
+  const { data } = await api.post('/api/agent/actions/confirm', payload)
+  return data
+}
+
+export async function fetchAuditLogs(limit = 100) {
+  const { data } = await api.get('/api/audit', { params: { limit } })
   return data
 }
 

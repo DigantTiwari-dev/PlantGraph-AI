@@ -13,6 +13,8 @@ class Settings(BaseSettings):
     )
 
     relate_db_path: str = "./data/plantgraph.rl"
+    relate_storage_mode: str = "file"  # "file" (.rl), "directory", or "memory"
+    checkpoint_db_path: str = "./data/langgraph_checkpoints.db"
     upload_dir: str = "./data/uploads"
     sample_data_dir: str = "./sample_data"
     api_host: str = "0.0.0.0"
@@ -38,6 +40,10 @@ class Settings(BaseSettings):
     @property
     def db_file(self) -> Path:
         return self.resolve_path(self.relate_db_path)
+
+    @property
+    def checkpoint_file(self) -> Path:
+        return self.resolve_path(self.checkpoint_db_path)
 
     @property
     def uploads_path(self) -> Path:

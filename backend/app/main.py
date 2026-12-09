@@ -20,10 +20,16 @@ logger = logging.getLogger("plantgraph")
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    if "change-in-production" in settings.jwt_secret_key:
+        logger.warning(
+            "JWT_SECRET_KEY is using the development default. Set JWT_SECRET_KEY in .env before production deployment."
+        )
     try:
-        health = relate_client.health_check()
+        health = relate_client.validate_storage_on_startup()
         logger.info(
-            "Connected to persistent Relate database at %s (%s nodes, %s relationships)",
+            "Relate storage check (mode=%s, status=%s) at %s (%s nodes, %s relationships)",
+            health["storage_mode"],
+            health["status"],
             health["database"],
             health["node_count"],
             health["relationship_count"],

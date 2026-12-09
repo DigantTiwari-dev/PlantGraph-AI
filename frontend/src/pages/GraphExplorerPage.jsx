@@ -1,18 +1,34 @@
 import React, { useEffect, useMemo, useState } from 'react'
 import {
   AlertTriangle,
+  Expand,
   FileText,
   Filter,
   GitBranch,
+  History,
   RefreshCw,
   Search,
   X,
 } from 'lucide-react'
-import { fetchEquipmentDetail, fetchGraph } from '../services/api'
+import { fetchEquipmentConnections, fetchEquipmentDetail, fetchGraph } from '../services/api'
 import GraphCanvas from '../components/GraphCanvas'
 import { SeverityBadge, StatusBadge } from '../components/StatusBadge'
 
-const TYPE_FILTERS = ['All', 'Tank', 'Pump', 'Filter', 'Valve', 'MaintenanceRecord', 'SafetyNote', 'Document']
+const TYPE_FILTERS = [
+  'All',
+  'Tank',
+  'Pump',
+  'Filter',
+  'Valve',
+  'Instrument',
+  'ProcessUnit',
+  'MaintenanceRecord',
+  'InspectionRecord',
+  'HazopHazard',
+  'SafetySafeguard',
+  'SafetyNote',
+  'Document',
+]
 
 export default function GraphExplorerPage({
   highlightedNodeIds = [],
@@ -31,6 +47,27 @@ export default function GraphExplorerPage({
   const [selectedNode, setSelectedNode] = useState(null)
   const [selectedNodeDetail, setSelectedNodeDetail] = useState(null)
   const [selectedEdge, setSelectedEdge] = useState(null)
+  const [expandedConnections, setExpandedConnections] = useState(null)
+
+  const handleExpandConnections = async (eqId) => {
+    try {
+      const conn = await fetchEquipmentConnections(eqId, 1)
+      setExpandedConnections(conn)
+      if (conn?.connections?.length) {
+        const ids = Array.from(
+          new Set([
+            eqId,
+            ...conn.connections.map((c) => c.target_id || c.connected_id).filter(Boolean),
+          ])
+        )
+        setSearchTerm('')
+        setTypeFilter('All')
+        setExpandedConnections({ ...conn, neighborIds: ids })
+      }
+    } catch {
+      setExpandedConnections(null)
+    }
+  }
 
   const loadGraph = async () => {
     setLoading(true)
@@ -246,7 +283,7 @@ export default function GraphExplorerPage({
                   </button>
                 </div>
 
-                <div className="flex flex-wrap gap-1.5">
+                <div className="flex flex-wrap items-center gap-1.5">
                   {selectedNode.labels?.map((lbl) => (
                     <span
                       key={lbl}
@@ -255,7 +292,30 @@ export default function GraphExplorerPage({
                       :{lbl}
                     </span>
                   ))}
+                  {selectedNode.node_category === 'Equipment' && (
+                    <button
+                      type="button"
+                      onClick={() => handleExpandConnections(selectedNode.id)}
+                      className="ml-auto inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded bg-cyan-500/15 border border-cyan-500/40 text-cyan-300 hover:bg-cyan-500/25 cursor-pointer"
+                    >
+                      <Expand className="w-3 h-3" />
+                      <span>Expand Connected</span>
+                    </button>
+                  )}
                 </div>
+
+                {expandedConnections?.connections?.length > 0 && expandedConnections?.equipment_id === selectedNode.id && (
+                  <div className="rounded-lg bg-cyan-500/5 border border-cyan-500/25 p-3 space-y-1.5 text-xs">
+                    <div className="font-semibold text-cyan-300 text-[11px] uppercase tracking-wider">
+                      1-Hop Relate Connections ({expandedConnections.connections.length})
+                    </div>
+                    {expandedConnections.connections.map((c, idx) => (
+                      <div key={idx} className="font-mono text-[11px] text-slate-300">
+                        {c.source} -[{c.type}]→ {c.target}
+                      </div>
+                    ))}
+                  </div>
+                )}
 
                 <div className="space-y-2 text-xs">
                   <h4 className="font-semibold text-slate-300 uppercase tracking-wider text-[11px]">
@@ -310,6 +370,39 @@ export default function GraphExplorerPage({
                         )}
                       </div>
                     ))}
+                  </div>
+                )}
+
+                {selectedNodeDetail?.spec_history?.length > 0 && (
+                  <div className="space-y-2">
+                    <h4 className="font-semibold text-slate-300 uppercase tracking-wider text-[11px] flex items-center gap-1.5">
+                      <History className="w-3.5 h-3.5 text-sky-400" />
+                      Specification Version History ({selectedNodeDetail.spec_history.length})
+                    </h4>
+                    <div className="space-y-1.5">
+                      {selectedNodeDetail.spec_history.map((sp) => (
+                        <div
+                          key={sp.id}
+                          className="rounded-lg bg-[#0d1424] border border-slate-800 px-3 py-2 text-xs space-y-0.5"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-mono text-slate-200">{sp.spec_key}: {sp.value}</span>
+                            <span
+                              className={`text-[10px] font-mono px-1.5 py-0.5 rounded ${
+                                sp.status === 'active'
+                                  ? 'bg-emerald-500/20 text-emerald-300'
+                                  : 'bg-slate-800 text-slate-400'
+                              }`}
+                            >
+                              v{sp.version} · {sp.status}
+                            </span>
+                          </div>
+                          <div className="text-[11px] text-slate-500 font-mono">
+                            {sp.source_document}{sp.page ? ` (p.${sp.page})` : ''}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
                   </div>
                 )}
 

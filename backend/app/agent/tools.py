@@ -5,7 +5,8 @@ from typing import Any, Dict, List, Optional
 
 from app.database.relate_client import ReadOnlyViolationError, RelateClient, relate_client
 
-FORBIDDEN_LABELS_RE = re.compile(r":\s*(?:User|Workspace|RevokedToken)\b", re.IGNORECASE)
+FORBIDDEN_LABELS_RE = re.compile(r":\s*(?:User|Workspace|RevokedToken|AgentMemory)\b", re.IGNORECASE)
+FORBIDDEN_CYPHER_INJECTION_RE = re.compile(r"(?://|/\*|\bUNION\b|\bOR\s+TRUE\b)", re.IGNORECASE)
 
 
 def equipment_lookup(
@@ -14,13 +15,13 @@ def equipment_lookup(
     workspace_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Find equipment nodes in Relate by exact ID or partial name/type match."""
-    if not client.db_path.exists():
+    if not client.store_exists():
         return {"tool": "equipment_lookup", "cypher": "", "params": {}, "results": []}
 
     ws_clause = "e.workspace_id = $workspace_id AND " if workspace_id else ""
     cypher = f"""
     MATCH (e:Equipment)
-    WHERE {ws_clause}(
+    WHERE {ws_clause}coalesce(e.archived, false) = false AND (
        toLower(e.id) = toLower($q)
        OR toLower(e.name) CONTAINS toLower($q)
        OR toLower(e.equipment_type) CONTAINS toLower($q)
@@ -50,25 +51,25 @@ def relate_graph_query(
     workspace_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Execute a validated, strictly read-only, workspace-scoped Cypher query against Relate."""
-    if not client.db_path.exists():
+    if not client.store_exists():
         return {"tool": "relate_graph_query", "cypher": cypher.strip(), "results": [], "graph": {"nodes": [], "relationships": []}}
 
-    if FORBIDDEN_LABELS_RE.search(cypher):
+    if FORBIDDEN_LABELS_RE.search(cypher) or FORBIDDEN_CYPHER_INJECTION_RE.search(cypher):
         return {
             "tool": "relate_graph_query",
             "cypher": cypher.strip(),
-            "error": "Access to authentication or system user nodes is forbidden.",
+            "error": "Query contains forbidden system labels or unsafe Cypher constructs.",
             "results": [],
             "graph": {"nodes": [], "relationships": []},
         }
 
     bound_params = dict(params or {})
     if workspace_id:
-        if "$workspace_id" not in cypher:
+        if not re.search(r"workspace_id\s*[:=]\s*\$workspace_id\b", cypher):
             return {
                 "tool": "relate_graph_query",
                 "cypher": cypher.strip(),
-                "error": "Workspace-scoped queries must filter by $workspace_id.",
+                "error": "Workspace-scoped queries must bind workspace_id = $workspace_id.",
                 "results": [],
                 "graph": {"nodes": [], "relationships": []},
             }
@@ -101,7 +102,7 @@ def relationship_traversal(
     workspace_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Find equipment connected directly or indirectly to equipment_id in Relate."""
-    if not client.db_path.exists():
+    if not client.store_exists():
         return {"tool": "relationship_traversal", "cypher": "", "params": {}, "results": []}
 
     hops = max(1, min(int(max_hops), 5))
@@ -157,7 +158,7 @@ def maintenance_lookup(
     workspace_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Retrieve maintenance records for equipment from Relate."""
-    if not client.db_path.exists():
+    if not client.store_exists():
         return {"tool": "maintenance_lookup", "cypher": "", "params": {}, "results": []}
 
     clauses: List[str] = []
@@ -203,7 +204,7 @@ def safety_lookup(
     workspace_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Retrieve safety notes and hazard requirements from Relate."""
-    if not client.db_path.exists():
+    if not client.store_exists():
         return {"tool": "safety_lookup", "cypher": "", "params": {}, "results": []}
 
     clauses: List[str] = []
@@ -249,7 +250,7 @@ def document_retrieval(
     workspace_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Retrieve source documents linked to equipment or matching a search term in Relate."""
-    if not client.db_path.exists():
+    if not client.store_exists():
         return {"tool": "document_retrieval", "cypher": "", "params": {}, "results": []}
 
     ws_doc_filter = "d.workspace_id = $workspace_id" if workspace_id else "true"
@@ -296,4 +297,324 @@ def document_retrieval(
         "cypher": cypher.strip(),
         "params": params,
         "results": rows,
+    }
+
+
+def hazop_lookup(
+    equipment_ids: Optional[List[str]] = None,
+    severity: Optional[str] = None,
+    query: Optional[str] = None,
+    client: RelateClient = relate_client,
+    workspace_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Retrieve HAZOP hazards and safeguards from Relate."""
+    if not client.store_exists():
+        return {"tool": "hazop_lookup", "cypher": "", "params": {}, "results": []}
+
+    clauses: List[str] = []
+    params: Dict[str, Any] = {}
+    if workspace_id:
+        clauses.append("h.workspace_id = $workspace_id")
+        params["workspace_id"] = workspace_id
+    if equipment_ids:
+        clauses.append("h.equipment_id IN $equipment_ids")
+        params["equipment_ids"] = equipment_ids
+    if severity:
+        clauses.append("toLower(h.severity) = toLower($severity)")
+        params["severity"] = severity
+    if query:
+        clauses.append(
+            "(toLower(h.hazard) CONTAINS toLower($q) OR toLower(h.deviation) CONTAINS toLower($q) "
+            "OR toLower(h.safeguard) CONTAINS toLower($q))"
+        )
+        params["q"] = query
+
+    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    cypher = f"""
+    MATCH (h:HazopHazard)
+    {where_sql}
+    RETURN h.id AS hazop_id, h.process_node AS process_node, h.equipment_id AS equipment_id,
+           h.deviation AS deviation, h.hazard AS hazard, h.cause AS cause,
+           h.consequence AS consequence, h.safeguard AS safeguard,
+           h.recommendation AS recommendation, h.severity AS severity,
+           h.source_document AS source_document, h.page AS page, h.evidence AS evidence
+    ORDER BY h.id ASC
+    """
+    rows = client.execute_read(cypher, params)
+    return {"tool": "hazop_lookup", "cypher": cypher.strip(), "params": params, "results": rows}
+
+
+def inspection_lookup(
+    equipment_ids: Optional[List[str]] = None,
+    status: Optional[str] = None,
+    severity: Optional[str] = None,
+    client: RelateClient = relate_client,
+    workspace_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Retrieve inspection records from Relate."""
+    if not client.store_exists():
+        return {"tool": "inspection_lookup", "cypher": "", "params": {}, "results": []}
+
+    clauses: List[str] = []
+    params: Dict[str, Any] = {}
+    if workspace_id:
+        clauses.append("ir.workspace_id = $workspace_id")
+        params["workspace_id"] = workspace_id
+    if equipment_ids:
+        clauses.append("ir.equipment_id IN $equipment_ids")
+        params["equipment_ids"] = equipment_ids
+    if status:
+        clauses.append("toLower(ir.status) = toLower($status)")
+        params["status"] = status
+    if severity:
+        clauses.append("toLower(ir.severity) = toLower($severity)")
+        params["severity"] = severity
+
+    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    cypher = f"""
+    MATCH (ir:InspectionRecord)
+    {where_sql}
+    RETURN ir.id AS inspection_id, ir.equipment_id AS equipment_id,
+           ir.finding AS finding, ir.defect AS defect, ir.severity AS severity,
+           ir.status AS status, ir.inspection_date AS inspection_date,
+           ir.recommendation AS recommendation, ir.source_document AS source_document,
+           ir.page AS page, ir.evidence AS evidence
+    ORDER BY ir.inspection_date DESC, ir.id ASC
+    """
+    rows = client.execute_read(cypher, params)
+    return {"tool": "inspection_lookup", "cypher": cypher.strip(), "params": params, "results": rows}
+
+
+def impact_analysis_traversal(
+    equipment_id: str,
+    max_hops: int = 3,
+    client: RelateClient = relate_client,
+    workspace_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Trace directed upstream and downstream dependencies in Relate for industrial failure impact analysis."""
+    if not client.store_exists():
+        return {"tool": "impact_analysis_traversal", "cypher": "", "upstream": [], "downstream": []}
+
+    hops = max(1, min(int(max_hops), 5))
+    start_props = "{id: $id, workspace_id: $workspace_id}" if workspace_id else "{id: $id}"
+    ws_other = "AND other.workspace_id = $workspace_id" if workspace_id else ""
+    params: Dict[str, Any] = {"id": equipment_id}
+    if workspace_id:
+        params["workspace_id"] = workspace_id
+
+    downstream_cypher = f"""
+    MATCH p = (start:Equipment {start_props})-[rels:FEEDS|DISCHARGES_TO|CONNECTED_TO|MEASURED_BY|CONTROLLED_BY*1..{hops}]->(other:Equipment)
+    WHERE other.id <> start.id {ws_other}
+    RETURN other.id AS equipment_id, other.name AS name, other.equipment_type AS equipment_type,
+           length(p) AS hop_distance,
+           [n IN nodes(p) | n.id] AS path_node_ids,
+           [r IN rels | {{type: type(r), edge_key: r.edge_key, line_tag: r.line_tag, verified: coalesce(r.verified, true), source_document: r.source_document}}] AS path_rels
+    ORDER BY hop_distance ASC, equipment_id ASC
+    """
+    upstream_cypher = f"""
+    MATCH p = (other:Equipment)-[rels:FEEDS|DISCHARGES_TO|CONNECTED_TO*1..{hops}]->(start:Equipment {start_props})
+    WHERE other.id <> start.id {ws_other}
+    RETURN other.id AS equipment_id, other.name AS name, other.equipment_type AS equipment_type,
+           length(p) AS hop_distance,
+           [n IN nodes(p) | n.id] AS path_node_ids,
+           [r IN rels | {{type: type(r), edge_key: r.edge_key, line_tag: r.line_tag, verified: coalesce(r.verified, true), source_document: r.source_document}}] AS path_rels
+    ORDER BY hop_distance ASC, equipment_id ASC
+    """
+    down_rows = client.execute_read(downstream_cypher, params)
+    up_rows = client.execute_read(upstream_cypher, params)
+
+    def dedup(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        seen: Dict[str, Dict[str, Any]] = {}
+        for r in rows:
+            eid = r["equipment_id"]
+            if eid not in seen:
+                seen[eid] = r
+        return list(seen.values())
+
+    return {
+        "tool": "impact_analysis_traversal",
+        "cypher": downstream_cypher.strip(),
+        "params": params,
+        "downstream": dedup(down_rows),
+        "upstream": dedup(up_rows),
+    }
+
+
+def hybrid_document_search(
+    query: str,
+    client: RelateClient = relate_client,
+    workspace_id: Optional[str] = None,
+    top_k: int = 5,
+) -> Dict[str, Any]:
+    """Hybrid keyword + token-overlap BM25-style retrieval over workspace Document chunks in Relate."""
+    docs_res = document_retrieval(query=None, client=client, workspace_id=workspace_id)
+    q_tokens = {tok for tok in re.findall(r"[a-z0-9-]+", query.lower()) if len(tok) >= 2}
+    if not q_tokens:
+        return {
+            "tool": "hybrid_document_search",
+            "cypher": docs_res["cypher"],
+            "results": [],
+        }
+
+    scored: List[Tuple[float, Dict[str, Any]]] = []
+    for doc in docs_res["results"]:
+        text = doc.get("extracted_text") or ""
+        for idx, para in enumerate([p.strip() for p in re.split(r"\n{2,}", text) if p.strip()], start=1):
+            p_low = para.lower()
+            p_tokens = set(re.findall(r"[a-z0-9-]+", p_low))
+            overlap = q_tokens & p_tokens
+            if not overlap:
+                continue
+            score = len(overlap) / max(1.0, len(q_tokens) ** 0.5)
+            # Boost exact tag matches (e.g., p-101)
+            for tok in overlap:
+                if "-" in tok:
+                    score += 1.5
+            scored.append(
+                (
+                    round(score, 3),
+                    {
+                        "document_id": doc["document_id"],
+                        "filename": doc["filename"],
+                        "document_type": doc["document_type"],
+                        "chunk_index": idx,
+                        "score": round(score, 3),
+                        "snippet": para[:320],
+                    },
+                )
+            )
+    scored.sort(key=lambda x: x[0], reverse=True)
+    return {
+        "tool": "hybrid_document_search",
+        "cypher": docs_res["cypher"],
+        "results": [item for _, item in scored[:top_k]],
+    }
+
+
+def compare_document_versions(
+    equipment_id: Optional[str] = None,
+    filename: Optional[str] = None,
+    client: RelateClient = relate_client,
+    workspace_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Compare specification revisions across document versions in Relate."""
+    if not client.store_exists():
+        return {"tool": "compare_document_versions", "cypher": "", "comparisons": [], "documents": []}
+
+    clauses: List[str] = []
+    params: Dict[str, Any] = {}
+    if workspace_id:
+        clauses.append("sp.workspace_id = $workspace_id")
+        params["workspace_id"] = workspace_id
+    if equipment_id:
+        clauses.append("toLower(sp.equipment_id) = toLower($eq_id)")
+        params["eq_id"] = equipment_id
+    if filename:
+        clauses.append("toLower(sp.source_document) CONTAINS toLower($filename)")
+        params["filename"] = filename
+
+    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    cypher = f"""
+    MATCH (sp:EngineeringSpecification)
+    {where_sql}
+    RETURN sp.id AS id, sp.equipment_id AS equipment_id, sp.spec_key AS spec_key,
+           sp.value AS value, sp.source_document AS source_document,
+           sp.version AS version, sp.page AS page, sp.evidence AS evidence,
+           sp.status AS status
+    ORDER BY sp.equipment_id ASC, sp.spec_key ASC, sp.version ASC
+    """
+    rows = client.execute_read(cypher, params)
+
+    grouped: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
+    for r in rows:
+        key = (str(r.get("equipment_id") or ""), str(r.get("spec_key") or ""))
+        grouped.setdefault(key, []).append(r)
+
+    comparisons: List[Dict[str, Any]] = []
+    for (eq_id, spec_key), versions in grouped.items():
+        if len(versions) >= 2:
+            prev_rec = versions[-2]
+            curr_rec = versions[-1]
+            comparisons.append(
+                {
+                    "equipment_id": eq_id,
+                    "spec_key": spec_key,
+                    "previous_version": prev_rec.get("version"),
+                    "previous_value": prev_rec.get("value"),
+                    "previous_source": prev_rec.get("source_document"),
+                    "previous_status": prev_rec.get("status"),
+                    "latest_version": curr_rec.get("version"),
+                    "latest_value": curr_rec.get("value"),
+                    "latest_source": curr_rec.get("source_document"),
+                    "latest_status": curr_rec.get("status"),
+                    "changed": str(prev_rec.get("value")) != str(curr_rec.get("value")),
+                }
+            )
+        elif equipment_id or filename:
+            rec = versions[0]
+            comparisons.append(
+                {
+                    "equipment_id": eq_id,
+                    "spec_key": spec_key,
+                    "previous_version": None,
+                    "previous_value": None,
+                    "previous_source": None,
+                    "previous_status": None,
+                    "latest_version": rec.get("version"),
+                    "latest_value": rec.get("value"),
+                    "latest_source": rec.get("source_document"),
+                    "latest_status": rec.get("status"),
+                    "changed": False,
+                }
+            )
+
+    doc_clauses = ["d.workspace_id = $workspace_id"] if workspace_id else []
+    if filename:
+        doc_clauses.append("toLower(d.filename) CONTAINS toLower($filename)")
+    doc_where = f"WHERE {' AND '.join(doc_clauses)}" if doc_clauses else ""
+    doc_rows = client.execute_read(
+        f"""
+        MATCH (d:Document)
+        {doc_where}
+        RETURN d.id AS document_id, d.filename AS filename, d.document_type AS document_type,
+               d.ingested_at AS ingested_at, d.processing_status AS processing_status
+        ORDER BY d.ingested_at DESC
+        """,
+        params,
+    )
+    return {
+        "tool": "compare_document_versions",
+        "cypher": cypher.strip(),
+        "params": params,
+        "comparisons": comparisons,
+        "documents": doc_rows,
+    }
+
+
+def graph_statistics_summary(
+    client: RelateClient = relate_client,
+    workspace_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Return read-only Relate record counts by category for a workspace."""
+    if not client.store_exists():
+        return {"tool": "graph_statistics_summary", "cypher": "", "counts": {}}
+    ws_clause = "{workspace_id: $workspace_id}" if workspace_id else ""
+    params = {"workspace_id": workspace_id} if workspace_id else {}
+    queries = {
+        "equipment": f"MATCH (n:Equipment {ws_clause}) WHERE coalesce(n.archived, false) = false RETURN count(n) AS cnt",
+        "documents": f"MATCH (n:Document {ws_clause}) WHERE coalesce(n.archived, false) = false RETURN count(n) AS cnt",
+        "maintenance": f"MATCH (n:MaintenanceRecord {ws_clause}) WHERE coalesce(n.archived, false) = false RETURN count(n) AS cnt",
+        "inspections": f"MATCH (n:InspectionRecord {ws_clause}) WHERE coalesce(n.archived, false) = false RETURN count(n) AS cnt",
+        "hazop": f"MATCH (n:HazopHazard {ws_clause}) WHERE coalesce(n.archived, false) = false RETURN count(n) AS cnt",
+        "safety_notes": f"MATCH (n:SafetyNote {ws_clause}) WHERE coalesce(n.archived, false) = false RETURN count(n) AS cnt",
+        "pipelines": f"MATCH (n:Pipeline {ws_clause}) WHERE coalesce(n.archived, false) = false RETURN count(n) AS cnt",
+    }
+    counts: Dict[str, int] = {}
+    for key, cypher in queries.items():
+        rows = client.execute_read(cypher, params)
+        counts[key] = int(rows[0]["cnt"]) if rows else 0
+    return {
+        "tool": "graph_statistics_summary",
+        "cypher": queries["equipment"],
+        "counts": counts,
     }

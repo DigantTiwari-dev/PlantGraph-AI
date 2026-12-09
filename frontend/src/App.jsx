@@ -5,6 +5,7 @@ import AssistantPage from './pages/AssistantPage'
 import GraphExplorerPage from './pages/GraphExplorerPage'
 import IngestionPage from './pages/IngestionPage'
 import MaintenancePage from './pages/MaintenancePage'
+import RecordsManagerPage from './pages/RecordsManagerPage'
 import AuthPage from './pages/AuthPage'
 import {
   fetchHealth,
@@ -135,6 +136,7 @@ export default function App() {
         {activePage === 'maintenance' && (
           <MaintenancePage onInspectEquipment={handleInspectEquipment} />
         )}
+        {activePage === 'records' && <RecordsManagerPage onGraphUpdated={refreshHealth} />}
       </main>
     </div>
   )

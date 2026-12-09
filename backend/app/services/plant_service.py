@@ -17,12 +17,17 @@ from app.database.graph_store import (
     list_maintenance_records,
     list_safety_notes,
     save_document_draft,
+    supersede_specification_statement,
     upsert_document_statements,
     upsert_equipment_statements,
+    upsert_hazop_statements,
+    upsert_inspection_statements,
     upsert_maintenance_statements,
     upsert_plant_statement,
     upsert_relationship_statements,
     upsert_safety_statements,
+    upsert_sop_statements,
+    upsert_specification_statements,
 )
 from app.database.relate_client import RelateClient, relate_client
 from app.ingestion.extractor import extract_document_preview
@@ -91,14 +96,49 @@ def preview_uploaded_document(
     *,
     workspace_id: str = "default",
     user_id: str = "system",
+    doc_type_override: Optional[str] = None,
     client: RelateClient = relate_client,
 ) -> IngestionPreviewResponse:
+    existing_eq = list_equipment(client, workspace_id=workspace_id)
+    prior_docs = [d for d in list_documents(client, workspace_id=workspace_id) if d.filename == Path(filename).name]
+    next_version = len(prior_docs) + 1
     preview = extract_document_preview(
         filename=filename,
         file_bytes=file_bytes,
         upload_dir=settings.uploads_path,
         workspace_id=workspace_id,
+        existing_equipment=existing_eq,
+        doc_type_override=doc_type_override,
+        document_version=next_version,
     )
+    save_document_draft(preview, workspace_id=workspace_id, user_id=user_id, client=client)
+    return preview
+
+
+def reclassify_document_draft(
+    document_id: str,
+    new_doc_type: str,
+    *,
+    workspace_id: str,
+    user_id: str,
+    client: RelateClient = relate_client,
+) -> Optional[IngestionPreviewResponse]:
+    doc = get_document(document_id, client=client, workspace_id=workspace_id)
+    if doc is None:
+        return None
+    file_bytes = Path(doc.source_path).read_bytes() if doc.source_path and Path(doc.source_path).is_file() else doc.extracted_text.encode("utf-8")
+    existing_eq = list_equipment(client, workspace_id=workspace_id)
+    preview = extract_document_preview(
+        filename=doc.filename,
+        file_bytes=file_bytes,
+        upload_dir=settings.uploads_path,
+        workspace_id=workspace_id,
+        existing_equipment=existing_eq,
+        doc_type_override=new_doc_type,
+        document_version=doc.draft_preview.document_version if doc.draft_preview else 1,
+    )
+    # Keep original document_id
+    preview.document_id = document_id
     save_document_draft(preview, workspace_id=workspace_id, user_id=user_id, client=client)
     return preview
 
@@ -178,15 +218,138 @@ def confirm_ingestion(
     included_safety = [
         s for s in payload.safety_notes if _is_approved_for_commit(s.include, s.approval_status, s.confidence, True)
     ]
+    included_hazop = [
+        h for h in payload.hazop_items if _is_approved_for_commit(h.include, h.approval_status, h.confidence, True)
+    ]
+    included_insp = [
+        i for i in payload.inspection_records if _is_approved_for_commit(i.include, i.approval_status, i.confidence, True)
+    ]
+    included_sop = [
+        sp for sp in payload.sop_steps if _is_approved_for_commit(sp.include, sp.approval_status, sp.confidence, True)
+    ]
 
-    existing_rows = client.execute_read(
-        "MATCH (e:Equipment {workspace_id: $workspace_id}) RETURN e.id AS id",
-        {"workspace_id": workspace_id},
-    )
-    known_eq_ids = {r["id"] for r in existing_rows}
+    # Apply engineer-approved entity resolution merges (never auto-merge ambiguous ones)
+    merge_map: Dict[str, str] = {}
+    for cand in payload.resolution_candidates:
+        if cand.approved_merge and cand.resolved_id and cand.extracted_id != cand.resolved_id:
+            merge_map[cand.extracted_id] = cand.resolved_id
+
+    existing_eq_map = {eq.id: eq for eq in list_equipment(client, workspace_id=workspace_id)}
+    known_eq_ids = set(existing_eq_map.keys())
+    conflict_map = {(c.equipment_id, c.spec_key.strip().lower().replace(" ", "_")): c for c in payload.conflicts}
+    spec_statements: List[Tuple[str, Dict[str, Any]]] = []
 
     for ent in included_entities:
+        if ent.id in merge_map:
+            if ent.id not in ent.aliases:
+                ent.aliases.append(ent.id)
+            ent.id = merge_map[ent.id]
         known_eq_ids.add(ent.id)
+
+        existing_eq = existing_eq_map.get(ent.id)
+        merged_specs: Dict[str, Any] = dict(existing_eq.specifications) if existing_eq else {}
+        existing_norm_keys = {k.strip().lower().replace(" ", "_"): k for k in merged_specs}
+        effective_source = existing_eq.source_document if (existing_eq and existing_eq.source_document) else payload.filename
+        effective_version = existing_eq.document_version if existing_eq else payload.document_version
+
+        for raw_k, in_val in (ent.specifications or {}).items():
+            if in_val in (None, ""):
+                continue
+            norm_k = raw_k.strip().lower().replace(" ", "_")
+            matched_key = existing_norm_keys.get(norm_k, raw_k)
+            if matched_key in merged_specs and str(merged_specs[matched_key]).strip().lower() != str(in_val).strip().lower():
+                conf = conflict_map.get((ent.id, norm_k))
+                res = conf.resolution if conf else "pending"
+                # Ensure baseline existing value is recorded in EngineeringSpecification history
+                base_ver = existing_eq.document_version if existing_eq else 1
+                base_src = (existing_eq.source_document or "Verified Graph") if existing_eq else "Verified Graph"
+                if res == "accept_incoming":
+                    spec_statements.extend(
+                        upsert_specification_statements(
+                            spec_id=f"SPEC-{ent.id}-{norm_k}-v{base_ver}",
+                            equipment_id=ent.id,
+                            spec_key=matched_key,
+                            value=merged_specs[matched_key],
+                            source_document=base_src,
+                            version=base_ver,
+                            evidence=f"Historical value prior to {payload.filename}",
+                            status="superseded",
+                            workspace_id=workspace_id,
+                        )
+                    )
+                    spec_statements.append(
+                        supersede_specification_statement(
+                            equipment_id=ent.id,
+                            spec_key=matched_key,
+                            workspace_id=workspace_id,
+                        )
+                    )
+                    merged_specs[matched_key] = in_val
+                    effective_source = payload.filename
+                    effective_version = payload.document_version
+                    spec_statements.extend(
+                        upsert_specification_statements(
+                            spec_id=f"SPEC-{ent.id}-{norm_k}-v{payload.document_version}",
+                            equipment_id=ent.id,
+                            spec_key=matched_key,
+                            value=in_val,
+                            source_document=payload.filename,
+                            version=payload.document_version,
+                            page=ent.page,
+                            evidence=conf.evidence if conf else ent.evidence,
+                            status="active",
+                            workspace_id=workspace_id,
+                        )
+                    )
+                else:
+                    # Keep existing value; never silently overwrite! Record incoming conflict in history
+                    spec_statements.extend(
+                        upsert_specification_statements(
+                            spec_id=f"SPEC-{ent.id}-{norm_k}-v{base_ver}",
+                            equipment_id=ent.id,
+                            spec_key=matched_key,
+                            value=merged_specs[matched_key],
+                            source_document=base_src,
+                            version=base_ver,
+                            evidence=f"Retained verified specification from {base_src}",
+                            status="active",
+                            workspace_id=workspace_id,
+                        )
+                    )
+                    spec_statements.extend(
+                        upsert_specification_statements(
+                            spec_id=f"SPEC-{ent.id}-{norm_k}-v{payload.document_version}",
+                            equipment_id=ent.id,
+                            spec_key=matched_key,
+                            value=in_val,
+                            source_document=payload.filename,
+                            version=payload.document_version,
+                            page=ent.page,
+                            evidence=conf.evidence if conf else ent.evidence,
+                            status="rejected_superseded" if res == "keep_existing" else "pending_conflict",
+                            workspace_id=workspace_id,
+                        )
+                    )
+            else:
+                merged_specs[matched_key] = in_val
+                existing_norm_keys[norm_k] = matched_key
+                effective_source = payload.filename
+                effective_version = payload.document_version
+                spec_statements.extend(
+                    upsert_specification_statements(
+                        spec_id=f"SPEC-{ent.id}-{norm_k}-v{payload.document_version}",
+                        equipment_id=ent.id,
+                        spec_key=matched_key,
+                        value=in_val,
+                        source_document=payload.filename,
+                        version=payload.document_version,
+                        page=ent.page,
+                        evidence=ent.evidence,
+                        status="active",
+                        workspace_id=workspace_id,
+                    )
+                )
+
         statements.extend(
             upsert_equipment_statements(
                 plant_id=payload.plant_id,
@@ -196,11 +359,24 @@ def confirm_ingestion(
                 description=ent.description,
                 status=ent.status,
                 location=ent.location,
-                specifications=ent.specifications,
-                source_document=payload.filename,
+                specifications=merged_specs,
+                source_document=effective_source,
                 workspace_id=workspace_id,
+                aliases=ent.aliases,
+                page=ent.page,
+                bbox=ent.bbox,
+                extraction_method=ent.extraction_method,
+                confidence=ent.confidence,
+                review_status="approved",
+                document_version=effective_version,
             )
         )
+
+    statements.extend(spec_statements)
+
+    for rel in included_rels:
+        rel.source = merge_map.get(rel.source, rel.source)
+        rel.target = merge_map.get(rel.target, rel.target)
 
     valid_rels = [r for r in included_rels if r.source in known_eq_ids and r.target in known_eq_ids]
     for rel in valid_rels:
@@ -216,6 +392,10 @@ def confirm_ingestion(
                 verified=rel.verified,
                 plant_id=payload.plant_id,
                 workspace_id=workspace_id,
+                page=rel.page,
+                bbox=rel.bbox,
+                extraction_method=rel.extraction_method,
+                review_status="approved",
             )
         )
 
@@ -274,6 +454,75 @@ def confirm_ingestion(
             )
         )
 
+    for hz in included_hazop:
+        eq_target = merge_map.get(hz.equipment_id, hz.equipment_id) if hz.equipment_id else None
+        if eq_target and eq_target not in known_eq_ids:
+            eq_target = None
+        statements.extend(
+            upsert_hazop_statements(
+                hazop_id=hz.id,
+                process_node=hz.process_node,
+                equipment_id=eq_target,
+                deviation=hz.deviation,
+                hazard=hz.hazard,
+                cause=hz.cause,
+                consequence=hz.consequence,
+                safeguard=hz.safeguard,
+                recommendation=hz.recommendation,
+                severity=hz.severity,
+                source_document=payload.filename,
+                page=hz.page,
+                evidence=hz.evidence,
+                doc_id=payload.document_id,
+                workspace_id=workspace_id,
+            )
+        )
+
+    valid_insp = [
+        i for i in included_insp
+        if merge_map.get(i.equipment_id, i.equipment_id) in known_eq_ids
+    ]
+    for ir in valid_insp:
+        eq_target = merge_map.get(ir.equipment_id, ir.equipment_id)
+        statements.extend(
+            upsert_inspection_statements(
+                inspection_id=ir.id,
+                equipment_id=eq_target,
+                finding=ir.finding,
+                defect=ir.defect,
+                severity=ir.severity,
+                status=ir.status,
+                inspection_date=ir.inspection_date,
+                recommendation=ir.recommendation,
+                source_document=payload.filename,
+                page=ir.page,
+                evidence=ir.evidence,
+                doc_id=payload.document_id,
+                workspace_id=workspace_id,
+            )
+        )
+
+    for sp in included_sop:
+        eq_target = merge_map.get(sp.equipment_id, sp.equipment_id) if sp.equipment_id else None
+        if eq_target and eq_target not in known_eq_ids:
+            eq_target = None
+        statements.extend(
+            upsert_sop_statements(
+                sop_id=sp.id,
+                procedure_name=sp.procedure_name,
+                step_number=sp.step_number,
+                equipment_id=eq_target,
+                instruction=sp.instruction,
+                operating_limits=sp.operating_limits,
+                warnings=sp.warnings,
+                source_document=payload.filename,
+                page=sp.page,
+                evidence=sp.evidence,
+                doc_id=payload.document_id,
+                workspace_id=workspace_id,
+            )
+        )
+
     tx = client.execute_write_batch(statements)
     return IngestionConfirmResponse(
         status="ingested",
@@ -285,6 +534,9 @@ def confirm_ingestion(
         ingested_relationships=len(valid_rels),
         ingested_maintenance_records=len(valid_mrs),
         ingested_safety_notes=len(included_safety),
+        ingested_hazop_items=len(included_hazop),
+        ingested_inspection_records=len(valid_insp),
+        ingested_sop_steps=len(included_sop),
     )
 
 
@@ -303,6 +555,7 @@ __all__ = [
     "list_maintenance_records",
     "list_safety_notes",
     "preview_uploaded_document",
+    "reclassify_document_draft",
     "reject_document_extraction",
     "seed_demo_for_workspace",
 ]

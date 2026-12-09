@@ -44,7 +44,7 @@ def register_user(
     if not clean_name:
         raise AuthError("Full name is required.")
 
-    if client.db_path.exists():
+    if client.store_exists():
         existing = client.execute_read(
             "MATCH (u:User {email: $email}) RETURN u.id AS id LIMIT 1",
             {"email": norm_email},
@@ -108,7 +108,7 @@ def authenticate_user(
     client: RelateClient = relate_client,
 ) -> UserProfile:
     norm_email = _normalize_email(email)
-    if not client.db_path.exists():
+    if not client.store_exists():
         raise InvalidCredentialsError("Invalid email or password.")
 
     rows = client.execute_read(
@@ -142,7 +142,7 @@ def authenticate_user(
 
 
 def get_user_by_id(user_id: str, client: RelateClient = relate_client) -> Optional[UserProfile]:
-    if not client.db_path.exists():
+    if not client.store_exists():
         return None
     rows = client.execute_read(
         """
@@ -191,7 +191,7 @@ def revoke_token(jti: str, exp: int, client: RelateClient = relate_client) -> No
 
 
 def is_token_revoked(jti: str, client: RelateClient = relate_client) -> bool:
-    if not jti or not client.db_path.exists():
+    if not jti or not client.store_exists():
         return False
     rows = client.execute_read(
         "MATCH (t:RevokedToken {jti: $jti}) RETURN t.jti AS jti LIMIT 1",

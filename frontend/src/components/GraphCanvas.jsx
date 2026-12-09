@@ -9,13 +9,17 @@ import ReactFlow, {
 } from 'reactflow'
 import 'reactflow/dist/style.css'
 import {
+  Activity,
   AlertTriangle,
+  ClipboardCheck,
   Cog,
   Cylinder,
   FileText,
   Filter,
   GitCommitHorizontal,
+  Layers,
   ShieldAlert,
+  ShieldCheck,
   SlidersHorizontal,
   Wrench,
 } from 'lucide-react'
@@ -26,8 +30,13 @@ const TYPE_ICONS = {
   Filter: Filter,
   Valve: SlidersHorizontal,
   Pipeline: GitCommitHorizontal,
+  Instrument: Activity,
+  ProcessUnit: Layers,
   MaintenanceRecord: Wrench,
   SafetyNote: ShieldAlert,
+  HazopHazard: AlertTriangle,
+  SafetySafeguard: ShieldCheck,
+  InspectionRecord: ClipboardCheck,
   Document: FileText,
 }
 
@@ -37,8 +46,13 @@ const TYPE_COLORS = {
   Filter: 'text-indigo-400 bg-indigo-500/15 border-indigo-500/30',
   Valve: 'text-teal-400 bg-teal-500/15 border-teal-500/30',
   Pipeline: 'text-slate-300 bg-slate-700/50 border-slate-600',
+  Instrument: 'text-emerald-300 bg-emerald-500/15 border-emerald-500/30',
+  ProcessUnit: 'text-blue-300 bg-blue-500/15 border-blue-500/30',
   MaintenanceRecord: 'text-amber-300 bg-amber-500/15 border-amber-500/30',
   SafetyNote: 'text-orange-300 bg-orange-500/15 border-orange-500/30',
+  HazopHazard: 'text-rose-300 bg-rose-500/15 border-rose-500/30',
+  SafetySafeguard: 'text-emerald-300 bg-emerald-500/15 border-emerald-500/30',
+  InspectionRecord: 'text-yellow-300 bg-yellow-500/15 border-yellow-500/30',
   Document: 'text-violet-300 bg-violet-500/15 border-violet-500/30',
 }
 

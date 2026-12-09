@@ -13,6 +13,7 @@ from app.config import settings
 logger = logging.getLogger(__name__)
 
 _DB_LOCK = threading.RLock()
+ALLOWED_STORAGE_MODES = {"file", "directory", "memory"}
 
 
 class RelateDatabaseError(Exception):
@@ -56,19 +57,93 @@ def serialize_relate_value(value: Any) -> Any:
 
 
 class RelateClient:
-    """Thread-safe wrapper around the embedded Relate graph database."""
+    """Thread-safe wrapper around the embedded Relate graph database.
 
-    def __init__(self, db_path: Optional[Path] = None) -> None:
-        self.db_path = Path(db_path) if db_path else settings.db_file
+    Supports three storage modes compatible with relate-db 1.6.0:
+    - 'file': single-file .rl bundle (production default)
+    - 'directory': WAL-backed directory store supporting concurrent readers
+    - 'memory': ephemeral :memory: store for isolated tests
+    """
+
+    def __init__(
+        self,
+        db_path: Optional[Path | str] = None,
+        storage_mode: Optional[str] = None,
+    ) -> None:
+        if storage_mode is not None:
+            raw_mode = storage_mode.strip().lower()
+        elif str(db_path) == ":memory:":
+            raw_mode = "memory"
+        elif db_path is not None:
+            p = Path(db_path)
+            raw_mode = "file" if p.suffix.lower() == ".rl" else "directory"
+        else:
+            raw_mode = (settings.relate_storage_mode or "file").strip().lower()
+        if raw_mode not in ALLOWED_STORAGE_MODES:
+            raise ValueError(
+                f"Unsupported Relate storage_mode '{raw_mode}'. Allowed: {sorted(ALLOWED_STORAGE_MODES)}."
+            )
+        self.storage_mode = raw_mode
+        if raw_mode == "memory":
+            self.db_path = Path(":memory:")
+            self._memory_conn: Optional[relate.Connection] = None
+        else:
+            self.db_path = Path(db_path) if db_path else settings.db_file
+            self._memory_conn = None
+
+    @property
+    def is_memory(self) -> bool:
+        return self.storage_mode == "memory"
+
+    def store_exists(self) -> bool:
+        if self.is_memory:
+            return True
+        if self.storage_mode == "directory":
+            return self.db_path.is_dir() and (self.db_path / "manifest.json").exists()
+        return self.db_path.is_file()
+
+    def close_memory(self) -> None:
+        with _DB_LOCK:
+            if self._memory_conn is not None and not self._memory_conn.closed:
+                self._memory_conn.close()
+            self._memory_conn = None
 
     @contextmanager
     def connection(self, *, read_only: bool = False, autocommit: bool = True) -> Iterator[relate.Connection]:
         """Open a Relate connection under a process lock and close it on exit."""
+        if self.is_memory:
+            with _DB_LOCK:
+                if self._memory_conn is None or self._memory_conn.closed:
+                    self._memory_conn = relate.connect(":memory:")
+                conn = self._memory_conn
+                prev_autocommit = conn.autocommit
+                try:
+                    conn.autocommit = autocommit
+                    yield conn
+                    if not autocommit:
+                        conn.commit()
+                except relate.Error as exc:
+                    if not autocommit:
+                        try:
+                            conn.rollback()
+                        except Exception:
+                            pass
+                    raise RelateDatabaseError(str(exc)) from exc
+                finally:
+                    try:
+                        conn.autocommit = prev_autocommit
+                    except Exception:
+                        pass
+            return
+
         if not read_only:
-            self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        elif not self.db_path.exists():
+            if self.storage_mode == "directory":
+                self.db_path.mkdir(parents=True, exist_ok=True)
+            else:
+                self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        elif not self.store_exists():
             raise RelateDatabaseError(
-                f"Relate database file not found at '{self.db_path}'. Run seed_dataset.py first."
+                f"Relate database store not found at '{self.db_path}' (mode={self.storage_mode}). Run seed_dataset.py first."
             )
 
         with _DB_LOCK:
@@ -120,7 +195,7 @@ class RelateClient:
         params: Optional[Dict[str, Any]] = None,
     ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
         """Validate (via conn.classify) and execute a read-only Cypher query, returning rows and graph entities."""
-        with self.connection(read_only=True) as conn:
+        with self.connection(read_only=not self.is_memory) as conn:
             try:
                 classification = conn.classify(query, params)
             except relate.Error as exc:
@@ -167,16 +242,27 @@ class RelateClient:
             bookmark = conn.commit()
         return {"stats": totals, "bookmark": bookmark}
 
+    def validate_storage_on_startup(self) -> Dict[str, Any]:
+        """Validate storage configuration without overwriting existing data."""
+        if not self.store_exists():
+            return {
+                "status": "uninitialized",
+                "storage_mode": self.storage_mode,
+                "database": str(self.db_path),
+                "node_count": 0,
+                "relationship_count": 0,
+            }
+        health = self.health_check()
+        health["storage_mode"] = self.storage_mode
+        return health
+
     def health_check(self) -> Dict[str, Any]:
         """Verify Relate database connectivity and return node/relationship counts."""
-        rows = self.execute_read(
-            "MATCH (n) RETURN count(n) AS node_count"
-        )
-        rel_rows = self.execute_read(
-            "MATCH ()-[r]->() RETURN count(r) AS rel_count"
-        )
+        rows = self.execute_read("MATCH (n) RETURN count(n) AS node_count")
+        rel_rows = self.execute_read("MATCH ()-[r]->() RETURN count(r) AS rel_count")
         return {
             "status": "connected",
+            "storage_mode": self.storage_mode,
             "database": str(self.db_path),
             "node_count": rows[0]["node_count"] if rows else 0,
             "relationship_count": rel_rows[0]["rel_count"] if rel_rows else 0,

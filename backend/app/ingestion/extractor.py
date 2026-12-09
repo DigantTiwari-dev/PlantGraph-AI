@@ -14,12 +14,34 @@ import pymupdf
 from openpyxl import load_workbook
 
 from app.config import settings
+from app.ingestion.classifier import classify_document
+from app.ingestion.entity_resolution import (
+    detect_prose_entity_aliases,
+    detect_specification_conflicts,
+    resolve_entities_against_workspace,
+)
+from app.ingestion.extractors.common import (
+    infer_equipment_type,
+    infer_hazard_type,
+    infer_safety_severity,
+)
+from app.ingestion.extractors.datasheet import extract_datasheet
+from app.ingestion.extractors.hazop import extract_hazop
+from app.ingestion.extractors.line_list import extract_line_list
+from app.ingestion.extractors.maintenance_inspection import extract_maintenance_or_inspection
+from app.ingestion.extractors.pfd import extract_pfd
+from app.ingestion.extractors.pid import extract_pid
+from app.ingestion.extractors.sop import extract_sop
 from app.schemas.models import (
+    EquipmentSummary,
     ExtractedEntityDraft,
     ExtractedMaintenanceDraft,
     ExtractedRelationshipDraft,
     ExtractedSafetyDraft,
+    HazopHazardDraft,
     IngestionPreviewResponse,
+    InspectionRecordDraft,
+    SopStepDraft,
 )
 
 logger = logging.getLogger(__name__)
@@ -27,67 +49,19 @@ logger = logging.getLogger(__name__)
 ALLOWED_EXTENSIONS = {".pdf", ".csv", ".json", ".txt", ".xlsx"}
 MAX_FILE_SIZE_BYTES = 15 * 1024 * 1024  # 15 MB
 
-EQUIPMENT_TAG_RE = re.compile(r"\b([A-Z]{1,3}-\d{2,4}[A-Z]?)\b")
-LINE_TAG_RE = re.compile(r"\b(L-\d{2,4}[A-Z]?)\b")
-NON_EQUIPMENT_PREFIXES = ("L-", "PID-", "MR-", "DOC-", "DS-", "E2E-", "REV-", "PLT-", "SAF-")
 
-_RELATION_PATTERNS: List[Tuple[re.Pattern[str], str]] = [
-    (
-        re.compile(
-            r"\b([A-Z]{1,3}-\d{2,4}[A-Z]?)\s+(?:feeds|supplies|pumps\s+to)\s+([A-Z]{1,3}-\d{2,4}[A-Z]?)"
-            r"(?:[^.\n]*?\bline\s+([A-Z]{1,3}-\d{2,4}[A-Z]?))?",
-            re.IGNORECASE,
-        ),
-        "FEEDS",
-    ),
-    (
-        re.compile(
-            r"\b([A-Z]{1,3}-\d{2,4}[A-Z]?)\s+(?:discharges\s+to|flows\s+to|outputs\s+to)\s+([A-Z]{1,3}-\d{2,4}[A-Z]?)"
-            r"(?:[^.\n]*?\bline\s+([A-Z]{1,3}-\d{2,4}[A-Z]?))?",
-            re.IGNORECASE,
-        ),
-        "DISCHARGES_TO",
-    ),
-    (
-        re.compile(
-            r"\b([A-Z]{1,3}-\d{2,4}[A-Z]?)\s+(?:connects\s+to|connected\s+to|routes\s+to)\s+([A-Z]{1,3}-\d{2,4}[A-Z]?)"
-            r"(?:[^.\n]*?\bline\s+([A-Z]{1,3}-\d{2,4}[A-Z]?))?",
-            re.IGNORECASE,
-        ),
-        "CONNECTED_TO",
-    ),
-]
-
-
-def _infer_equipment_type(tag: str, context: str = "") -> str:
-    ctx = context.lower()
-    if "tank" in ctx or tag.startswith(("T-", "TK-")):
-        return "Tank"
-    if "pump" in ctx or tag.startswith("P-"):
-        return "Pump"
-    if "valve" in ctx or tag.startswith("V-"):
-        return "Valve"
-    if "filter" in ctx or tag.startswith("F-"):
-        return "Filter"
-    if "line" in ctx or "pipeline" in ctx or tag.startswith(("L-", "PL-")):
-        return "Pipeline"
-    if "compressor" in ctx or tag.startswith("C-"):
-        return "Compressor"
-    if "exchanger" in ctx or tag.startswith(("E-", "HX-")):
-        return "HeatExchanger"
-    return "Equipment"
-
-
-def _extract_pdf_text(file_bytes: bytes) -> Tuple[str, bool, List[str], str]:
+def _extract_pdf_text_and_stats(file_bytes: bytes) -> Tuple[str, bool, List[str], str, int]:
     warnings: List[str] = []
     ocr_used = False
     method = "pymupdf_text"
     doc = pymupdf.open(stream=file_bytes, filetype="pdf")
     pages_text: List[str] = []
     empty_pages: List[int] = []
+    drawing_count = 0
 
     try:
         for idx, page in enumerate(doc, start=1):
+            drawing_count += len(page.get_drawings())
             text = page.get_text("text").strip()
             if text:
                 pages_text.append(f"--- Page {idx} ---\n{text}")
@@ -119,14 +93,10 @@ def _extract_pdf_text(file_bytes: bytes) -> Tuple[str, bool, List[str], str]:
     finally:
         doc.close()
 
-    warnings.append(
-        "PDF extraction uses embedded text extraction rather than full visual P&ID symbol/line recognition; "
-        "review all extracted entities and any uncertain relationships before ingesting."
-    )
-    return "\n\n".join(pages_text).strip(), ocr_used, warnings, method
+    return "\n\n".join(pages_text).strip(), ocr_used, warnings, method, drawing_count
 
 
-def _parse_json_content(raw_text: str) -> Tuple[
+def _parse_json_content(raw_text: str, filename: str) -> Tuple[
     List[ExtractedEntityDraft],
     List[ExtractedRelationshipDraft],
     List[ExtractedMaintenanceDraft],
@@ -138,13 +108,14 @@ def _parse_json_content(raw_text: str) -> Tuple[
     entities: List[ExtractedEntityDraft] = []
     relationships: List[ExtractedRelationshipDraft] = []
     maintenance: List[ExtractedMaintenanceDraft] = []
+    safety_notes: List[ExtractedSafetyDraft] = []
 
     if isinstance(data, dict):
         for eq in data.get("equipment", []):
             tag = str(eq.get("tag") or eq.get("id") or "").strip()
             if not tag:
                 continue
-            eq_type = str(eq.get("type") or eq.get("equipment_type") or _infer_equipment_type(tag)).strip()
+            eq_type = str(eq.get("type") or eq.get("equipment_type") or infer_equipment_type(tag)).strip()
             specs = {
                 k: v
                 for k, v in eq.items()
@@ -160,6 +131,9 @@ def _parse_json_content(raw_text: str) -> Tuple[
                     status=str(eq.get("status") or "Operational"),
                     location=str(eq.get("area") or eq.get("location") or ""),
                     specifications=specs,
+                    source_document=filename,
+                    extraction_method="json_parser",
+                    evidence=f"JSON equipment entry: {tag}",
                     confidence="verified",
                 )
             )
@@ -174,6 +148,8 @@ def _parse_json_content(raw_text: str) -> Tuple[
                         target=dst,
                         type=rtype,
                         line_tag=str(rel.get("line_tag") or "").strip() or None,
+                        source_document=filename,
+                        extraction_method="json_parser",
                         evidence=f"Structured JSON relationship: {src} -[{rtype}]-> {dst}",
                         confidence="verified",
                         verified=True,
@@ -192,12 +168,13 @@ def _parse_json_content(raw_text: str) -> Tuple[
                         status=str(mr.get("status") or "Open"),
                         reported_date=str(mr.get("date") or mr.get("reported_date") or ""),
                         recommended_action=str(mr.get("recommended_action") or ""),
+                        source_document=filename,
                         page=mr.get("page"),
+                        extraction_method="json_parser",
                         evidence=f"JSON record {rid}: {mr.get('issue', '')}",
                         confidence="verified",
                     )
                 )
-        safety_notes: List[ExtractedSafetyDraft] = []
         for idx, sn in enumerate(data.get("safety_notes", data.get("safety", [])), start=1):
             if not isinstance(sn, dict):
                 continue
@@ -212,20 +189,21 @@ def _parse_json_content(raw_text: str) -> Tuple[
                     hazard_type=str(sn.get("hazard_type") or "General Safety"),
                     severity=str(sn.get("severity") or "Medium"),
                     requirement=req,
+                    source_document=filename,
                     page=sn.get("page"),
+                    extraction_method="json_parser",
                     evidence=req,
                     confidence="verified",
                 )
             )
     elif isinstance(data, list):
-        safety_notes = []
-        warnings.append("JSON root is a list; attempting equipment/maintenance detection by keys.")
+        warnings.append("JSON root is a list; attempting equipment detection by keys.")
         for item in data:
             if not isinstance(item, dict):
                 continue
             if "tag" in item or ("id" in item and "equipment_type" in item):
                 tag = str(item.get("tag") or item.get("id")).strip()
-                eq_type = str(item.get("type") or item.get("equipment_type") or _infer_equipment_type(tag))
+                eq_type = str(item.get("type") or item.get("equipment_type") or infer_equipment_type(tag))
                 entities.append(
                     ExtractedEntityDraft(
                         id=tag,
@@ -233,35 +211,44 @@ def _parse_json_content(raw_text: str) -> Tuple[
                         equipment_type=eq_type,
                         location=str(item.get("area") or item.get("location") or ""),
                         status=str(item.get("status") or "Operational"),
+                        source_document=filename,
+                        extraction_method="json_parser",
                         evidence=json.dumps(item, ensure_ascii=False)[:180],
                         confidence="verified",
                     )
                 )
-    else:
-        safety_notes = []
     return entities, relationships, maintenance, safety_notes, warnings
 
 
-def _parse_csv_content(raw_text: str) -> Tuple[
+def _parse_csv_content(raw_text: str, filename: str) -> Tuple[
     List[ExtractedEntityDraft],
     List[ExtractedRelationshipDraft],
     List[ExtractedMaintenanceDraft],
     List[ExtractedSafetyDraft],
     str,
     List[str],
+    List[str],
 ]:
     warnings: List[str] = []
     reader = csv.DictReader(io.StringIO(raw_text))
-    headers = {h.strip().lower() for h in (reader.fieldnames or [])}
+    raw_headers = list(reader.fieldnames or [])
+    headers = {h.strip().lower() for h in raw_headers}
     rows = list(reader)
 
     entities: List[ExtractedEntityDraft] = []
     relationships: List[ExtractedRelationshipDraft] = []
     maintenance: List[ExtractedMaintenanceDraft] = []
+    safety_notes: List[ExtractedSafetyDraft] = []
+
+    if {"line_number", "fluid"}.issubset(headers) or {"line_tag", "size_in"}.issubset(headers) or (
+        "line" in " ".join(headers) and ("fluid" in headers or "service" in headers)
+    ):
+        ents, rels, l_warns = extract_line_list(filename=filename, text=raw_text, is_csv=True)
+        return ents, rels, [], [], "line_list", l_warns, raw_headers
 
     if {"source", "target"}.issubset(headers):
         doc_type = "csv_relationships"
-        for row in rows:
+        for idx, row in enumerate(rows, start=1):
             src = (row.get("source") or "").strip()
             dst = (row.get("target") or "").strip()
             rtype = (row.get("type") or "CONNECTED_TO").strip().upper()
@@ -273,7 +260,10 @@ def _parse_csv_content(raw_text: str) -> Tuple[
                         target=dst,
                         type=rtype,
                         line_tag=ltag,
-                        evidence=f"CSV row: {src} {rtype} {dst}" + (f" ({ltag})" if ltag else ""),
+                        source_document=filename,
+                        page=1,
+                        extraction_method="csv_parser",
+                        evidence=f"CSV row {idx}: {src} {rtype} {dst}" + (f" ({ltag})" if ltag else ""),
                         confidence="verified",
                         verified=True,
                     )
@@ -295,17 +285,20 @@ def _parse_csv_content(raw_text: str) -> Tuple[
                     status=(row.get("status") or "Open").strip(),
                     reported_date=(row.get("date") or row.get("reported_date") or "").strip(),
                     recommended_action=(row.get("recommended_action") or "").strip(),
+                    source_document=filename,
                     page=int(page_raw) if page_raw.isdigit() else None,
+                    extraction_method="csv_parser",
+                    evidence=f"CSV row {idx}: {row.get('issue', '')}",
                     confidence="verified",
                 )
             )
     elif "tag" in headers or "id" in headers:
         doc_type = "csv_equipment"
-        for row in rows:
+        for idx, row in enumerate(rows, start=1):
             tag = (row.get("tag") or row.get("id") or "").strip()
             if not tag:
                 continue
-            eq_type = (row.get("type") or row.get("equipment_type") or _infer_equipment_type(tag)).strip()
+            eq_type = (row.get("type") or row.get("equipment_type") or infer_equipment_type(tag)).strip()
             specs = {
                 k: v.strip()
                 for k, v in row.items()
@@ -321,12 +314,15 @@ def _parse_csv_content(raw_text: str) -> Tuple[
                     status=(row.get("status") or "Operational").strip(),
                     location=(row.get("area") or row.get("location") or "").strip(),
                     specifications=specs,
+                    source_document=filename,
+                    page=1,
+                    extraction_method="csv_parser",
+                    evidence=f"CSV row {idx}: {tag} ({eq_type})",
                     confidence="verified",
                 )
             )
     elif {"hazard", "requirement"}.issubset(headers) or {"safety_id", "requirement"}.issubset(headers):
         doc_type = "csv_safety"
-        safety_notes: List[ExtractedSafetyDraft] = []
         for idx, row in enumerate(rows, start=1):
             req = (row.get("requirement") or row.get("hazard") or "").strip()
             if not req:
@@ -339,337 +335,145 @@ def _parse_csv_content(raw_text: str) -> Tuple[
                     hazard_type=(row.get("hazard_type") or "General Safety").strip(),
                     severity=(row.get("severity") or "Medium").strip(),
                     requirement=req,
-                    evidence=f"CSV safety row: {req}",
+                    source_document=filename,
+                    page=1,
+                    extraction_method="csv_parser",
+                    evidence=f"CSV safety row {idx}: {req}",
                     confidence="verified",
                 )
             )
-        return entities, relationships, maintenance, safety_notes, doc_type, warnings
     else:
         doc_type = "csv_generic"
-        warnings.append("CSV headers did not match standard equipment, relationship, or maintenance columns.")
+        warnings.append("CSV headers did not match standard equipment, relationship, line-list, maintenance, or safety columns.")
 
-    return entities, relationships, maintenance, [], doc_type, warnings
-
-
-SAFETY_LINE_RE = re.compile(
-    r"^(?:safety(?:\s+note|\s+warning|\s+requirement)?|hazard|warning|caution|ppe|loto|lockout|interlock|relief\s+valve)\s*:\s*(.+)$",
-    re.IGNORECASE,
-)
-SAFETY_KEYWORD_RE = re.compile(
-    r"\b(?:lockout|tagout|loto|ppe|relief\s+valve|overpressure|max(?:imum)?\s+(?:operating\s+)?pressure|"
-    r"emergency\s+shutdown|esd|corrosive|toxic|flammable|isolation\s+required|hazard|protective\s+equipment)\b",
-    re.IGNORECASE,
-)
+    return entities, relationships, maintenance, safety_notes, doc_type, warnings, raw_headers
 
 
-def _infer_hazard_type(text: str) -> str:
-    lower = text.lower()
-    if any(k in lower for k in ("pressure", "relief", "overpressure")):
-        return "Pressure/Relief"
-    if any(k in lower for k in ("lockout", "tagout", "loto", "isolation")):
-        return "Lockout/Isolation"
-    if any(k in lower for k in ("ppe", "corrosive", "toxic", "chemical", "spill")):
-        return "Chemical/PPE"
-    if any(k in lower for k in ("vibration", "bearing", "seal", "leak")):
-        return "Mechanical Integrity"
-    return "General Safety"
-
-
-def _infer_safety_severity(text: str) -> str:
-    lower = text.lower()
-    if any(k in lower for k in ("critical", "emergency", "overpressure", "toxic", "high", "shutdown")):
-        return "High"
-    if any(k in lower for k in ("caution", "ppe", "warning", "lockout", "loto", "leak")):
-        return "Medium"
-    return "Low"
-
-
-def _parse_text_content(text: str, filename: str, is_pdf: bool = False) -> Tuple[
+def _parse_excel_content(file_bytes: bytes, filename: str) -> Tuple[
+    str,
     List[ExtractedEntityDraft],
     List[ExtractedRelationshipDraft],
     List[ExtractedMaintenanceDraft],
     List[ExtractedSafetyDraft],
     str,
     List[str],
+    List[str],
 ]:
+    wb = load_workbook(filename=io.BytesIO(file_bytes), read_only=True, data_only=True)
+    all_entities: List[ExtractedEntityDraft] = []
+    all_rels: List[ExtractedRelationshipDraft] = []
+    all_maint: List[ExtractedMaintenanceDraft] = []
+    all_safety: List[ExtractedSafetyDraft] = []
     warnings: List[str] = []
-    entities_map: Dict[str, ExtractedEntityDraft] = {}
+    text_blocks: List[str] = []
+    detected_types: List[str] = []
+    all_headers: List[str] = []
+
+    try:
+        for sheet_name in wb.sheetnames:
+            ws = wb[sheet_name]
+            rows = list(ws.iter_rows(values_only=True))
+            if not rows:
+                continue
+            buf = io.StringIO()
+            writer = csv.writer(buf)
+            for row in rows:
+                if any(cell is not None and str(cell).strip() != "" for cell in row):
+                    writer.writerow(["" if c is None else str(c) for c in row])
+            sheet_csv = buf.getvalue().strip()
+            if not sheet_csv:
+                continue
+            text_blocks.append(f"--- Sheet: {sheet_name} ---\n{sheet_csv}")
+            ents, rels, maint, saf, dtype, s_warns, hdrs = _parse_csv_content(sheet_csv, filename)
+            all_entities.extend(ents)
+            all_rels.extend(rels)
+            all_maint.extend(maint)
+            all_safety.extend(saf)
+            detected_types.append(dtype)
+            all_headers.extend(hdrs)
+            warnings.extend(f"[{sheet_name}] {w}" for w in s_warns)
+    finally:
+        wb.close()
+
+    doc_type = detected_types[0] if len(detected_types) == 1 else "excel_workbook"
+    return "\n\n".join(text_blocks), all_entities, all_rels, all_maint, all_safety, doc_type, warnings, all_headers
+
+
+def _dispatch_text_or_pdf_extractor(
+    *,
+    doc_type: str,
+    filename: str,
+    text: str,
+    file_bytes: Optional[bytes],
+    is_pdf: bool,
+) -> Tuple[
+    List[ExtractedEntityDraft],
+    List[ExtractedRelationshipDraft],
+    List[ExtractedMaintenanceDraft],
+    List[ExtractedSafetyDraft],
+    List[HazopHazardDraft],
+    List[InspectionRecordDraft],
+    List[SopStepDraft],
+    List[str],
+]:
+    entities: List[ExtractedEntityDraft] = []
     relationships: List[ExtractedRelationshipDraft] = []
-    seen_rel_keys: Set[Tuple[str, str, str]] = set()
     maintenance: List[ExtractedMaintenanceDraft] = []
     safety_notes: List[ExtractedSafetyDraft] = []
-    seen_safety_text: Set[str] = set()
+    hazop_items: List[HazopHazardDraft] = []
+    inspections: List[InspectionRecordDraft] = []
+    sop_steps: List[SopStepDraft] = []
+    warnings: List[str] = []
 
-    # Build (page_number, line_text) pairs
-    line_records: List[Tuple[Optional[int], str]] = []
-    current_page: Optional[int] = 1 if is_pdf else None
-    for raw_line in text.splitlines():
-        line = raw_line.strip()
-        if not line:
-            continue
-        pdf_page_match = re.match(r"^---\s*Page\s+(\d+)(?:\s*\(OCR\))?\s*---$", line, re.IGNORECASE)
-        if pdf_page_match:
-            current_page = int(pdf_page_match.group(1))
-            continue
-        txt_page_match = re.match(r"^Page\s+(\d+)$", line, re.IGNORECASE)
-        if txt_page_match:
-            current_page = int(txt_page_match.group(1))
-            line_records.append((current_page, line))
-            continue
-        line_records.append((current_page, line))
-
-    lines = [ln for _, ln in line_records]
-
-    # Detect document type
-    lower_text = text.lower()
-    if "p&id" in lower_text or "pid" in filename.lower():
-        doc_type = "pid"
-    elif "finding:" in lower_text or "maintenance" in filename.lower():
-        doc_type = "maintenance_report"
-    elif "datasheet" in filename.lower() or "rated flow" in lower_text or "capacity:" in lower_text:
-        doc_type = "datasheet"
-    else:
-        doc_type = "text"
-
-    # 1. Parse equipment definitions: e.g. "T-101 - Raw Water Storage Tank" or "Equipment: P-101"
-    kv_blocks: Dict[str, str] = {}
-    kv_pages: Dict[str, Optional[int]] = {}
-    for pg, line in line_records:
-        if ":" in line and "|" not in line:
-            k, v = line.split(":", 1)
-            k_low = k.strip().lower()
-            kv_blocks[k_low] = v.strip()
-            kv_pages[k_low] = pg
-
-        dash_match = re.match(r"^([A-Z]{1,3}-\d{2,4}[A-Z]?)\s*[-–:]\s*(.+)$", line)
-        if dash_match:
-            tag = dash_match.group(1).upper()
-            name = dash_match.group(2).strip()
-            if not tag.startswith("L-"):
-                eq_type = _infer_equipment_type(tag, name)
-                entities_map[tag] = ExtractedEntityDraft(
-                    id=tag,
-                    name=name,
-                    equipment_type=eq_type,
-                    description=f"{name} ({eq_type})",
-                    source_document=filename,
-                    page=pg,
-                    evidence=line,
-                    confidence="verified",
-                )
-
-    # Datasheet single-equipment block
-    if "equipment" in kv_blocks:
-        eq_tag_match = EQUIPMENT_TAG_RE.search(kv_blocks["equipment"])
-        if eq_tag_match:
-            tag = eq_tag_match.group(1).upper()
-            name = kv_blocks.get("description") or tag
-            eq_type_raw = kv_blocks.get("type") or name
-            eq_type = _infer_equipment_type(tag, eq_type_raw)
-            specs = {
-                k: v
-                for k, v in kv_blocks.items()
-                if k not in {"document", "equipment", "description", "plant", "status", "safety", "hazard", "warning"}
-            }
-            entities_map[tag] = ExtractedEntityDraft(
-                id=tag,
-                name=name,
-                equipment_type=eq_type,
-                description=name,
-                location=kv_blocks.get("area", ""),
-                specifications=specs,
-                source_document=filename,
-                page=kv_pages.get("equipment"),
-                evidence=f"Equipment: {kv_blocks['equipment']} | Description: {name}",
-                confidence="verified",
-            )
-
-    # 2. Parse maintenance blocks (e.g. Page 2 / Equipment: P-101 | Date: 2026-11-18 / Finding: ...)
-    current_mr: Dict[str, Any] = {}
-    mr_seq = 1
-
-    def flush_mr() -> None:
-        nonlocal mr_seq
-        if current_mr.get("equipment_id") and current_mr.get("issue"):
-            rid = current_mr.get("id") or f"MR-{Path(filename).stem[:8].upper()}-{mr_seq:03d}"
-            mr_seq += 1
-            evidence_parts = [p for p in current_mr.get("evidence_lines", []) if p]
-            maintenance.append(
-                ExtractedMaintenanceDraft(
-                    id=rid,
-                    equipment_id=current_mr["equipment_id"],
-                    issue=current_mr["issue"],
-                    severity=current_mr.get("severity", "Medium"),
-                    status=current_mr.get("status", "Open"),
-                    reported_date=current_mr.get("reported_date", ""),
-                    recommended_action=current_mr.get("recommended_action", ""),
-                    source_document=filename,
-                    page=current_mr.get("page"),
-                    evidence=" | ".join(evidence_parts) if evidence_parts else current_mr["issue"],
-                    confidence="verified",
-                )
-            )
-        current_mr.clear()
-
-    for pg, line in line_records:
-        if re.match(r"^Page\s+\d+$", line, re.IGNORECASE):
-            flush_mr()
-            continue
-        eq_date_match = re.match(
-            r"^Equipment:\s*([A-Z]{1,3}-\d{2,4}[A-Z]?)\s*\|\s*Date:\s*([0-9-]+)",
-            line,
-            re.IGNORECASE,
+    if doc_type == "pid":
+        entities, relationships, safety_notes, warnings = extract_pid(
+            filename=filename, text=text, file_bytes=file_bytes, is_pdf=is_pdf
         )
-        if eq_date_match:
-            flush_mr()
-            current_mr["equipment_id"] = eq_date_match.group(1).upper()
-            current_mr["reported_date"] = eq_date_match.group(2)
-            current_mr["page"] = pg
-            current_mr["evidence_lines"] = [line]
-            continue
-        if current_mr:
-            if line.lower().startswith("finding:"):
-                current_mr["issue"] = line.split(":", 1)[1].strip().rstrip(".")
-                current_mr.setdefault("evidence_lines", []).append(line)
-            elif line.lower().startswith("severity:"):
-                sev_match = re.search(r"Severity:\s*([A-Za-z]+)", line, re.IGNORECASE)
-                stat_match = re.search(r"Status:\s*([A-Za-z]+)", line, re.IGNORECASE)
-                if sev_match:
-                    current_mr["severity"] = sev_match.group(1).capitalize()
-                if stat_match:
-                    current_mr["status"] = stat_match.group(1).capitalize()
-                current_mr.setdefault("evidence_lines", []).append(line)
-            elif line.lower().startswith("recommended action:"):
-                current_mr["recommended_action"] = line.split(":", 1)[1].strip().rstrip(".")
-                current_mr.setdefault("evidence_lines", []).append(line)
-    flush_mr()
+    elif doc_type == "pfd":
+        entities, relationships, safety_notes, warnings = extract_pfd(
+            filename=filename, text=text, is_pdf=is_pdf
+        )
+    elif doc_type == "datasheet":
+        entities, safety_notes, warnings = extract_datasheet(
+            filename=filename, text=text, is_pdf=is_pdf
+        )
+    elif doc_type == "line_list":
+        entities, relationships, warnings = extract_line_list(
+            filename=filename, text=text, is_csv=False
+        )
+    elif doc_type == "hazop":
+        entities, hazop_items, warnings = extract_hazop(
+            filename=filename, text=text, is_pdf=is_pdf
+        )
+    elif doc_type == "sop":
+        entities, sop_steps, safety_notes, warnings = extract_sop(
+            filename=filename, text=text, is_pdf=is_pdf
+        )
+    elif doc_type in {"maintenance_report", "inspection_report"}:
+        entities, maintenance, inspections, safety_notes, warnings = extract_maintenance_or_inspection(
+            filename=filename, text=text, doc_type=doc_type, is_pdf=is_pdf
+        )
+    else:
+        # Generic engineering document: extract explicit relationships, tags, maintenance blocks & safety
+        entities, relationships, safety_notes, warnings = extract_pid(
+            filename=filename, text=text, file_bytes=file_bytes, is_pdf=is_pdf
+        )
+        m_ents, maintenance, inspections, _, _ = extract_maintenance_or_inspection(
+            filename=filename, text=text, doc_type="maintenance_report", is_pdf=is_pdf
+        )
+        seen_e = {e.id for e in entities}
+        for me in m_ents:
+            if me.id not in seen_e:
+                entities.append(me)
 
-    # 3. Parse explicit relationships
-    for pg, line in line_records:
-        for pattern, rtype in _RELATION_PATTERNS:
-            for match in pattern.finditer(line):
-                src = match.group(1).upper()
-                dst = match.group(2).upper()
-                ltag = match.group(3).upper() if match.group(3) else None
-                if src == dst:
-                    continue
-                key = (src, rtype, dst)
-                if key not in seen_rel_keys:
-                    seen_rel_keys.add(key)
-                    relationships.append(
-                        ExtractedRelationshipDraft(
-                            source=src,
-                            target=dst,
-                            type=rtype,
-                            line_tag=ltag,
-                            source_document=filename,
-                            page=pg,
-                            evidence=line,
-                            confidence="verified",
-                            verified=True,
-                        )
-                    )
+    # Also detect prose equipment aliases (e.g. "Feed Pump 101") if not already in entities
+    existing_ids = {e.id for e in entities}
+    for prose_ent in detect_prose_entity_aliases(text, filename):
+        if prose_ent.id not in existing_ids and not any(prose_ent.name in e.aliases for e in entities):
+            entities.append(prose_ent)
+            existing_ids.add(prose_ent.id)
 
-    # 4. Extract explicit safety notes & hazards (grounded strictly in source lines)
-    saf_seq = 1
-    last_eq_in_context: Optional[str] = list(entities_map.keys())[0] if len(entities_map) == 1 else None
-    for pg, line in line_records:
-        eq_tags_in_line = [
-            m.upper() for m in EQUIPMENT_TAG_RE.findall(line) if not m.upper().startswith("L-")
-        ]
-        if eq_tags_in_line:
-            last_eq_in_context = eq_tags_in_line[0]
-
-        explicit_match = SAFETY_LINE_RE.match(line)
-        keyword_match = SAFETY_KEYWORD_RE.search(line)
-        if explicit_match or keyword_match:
-            req_text = explicit_match.group(1).strip() if explicit_match else line
-            norm_key = req_text.lower()
-            if norm_key in seen_safety_text:
-                continue
-            seen_safety_text.add(norm_key)
-            eq_id = eq_tags_in_line[0] if eq_tags_in_line else last_eq_in_context
-            hazard_type = _infer_hazard_type(line)
-            safety_notes.append(
-                ExtractedSafetyDraft(
-                    id=f"SAF-{Path(filename).stem[:6].upper()}-{saf_seq:03d}",
-                    equipment_id=eq_id,
-                    title=f"{hazard_type} Note",
-                    hazard_type=hazard_type,
-                    severity=_infer_safety_severity(line),
-                    requirement=req_text,
-                    source_document=filename,
-                    page=pg,
-                    evidence=line,
-                    confidence="verified" if explicit_match else "medium",
-                )
-            )
-            saf_seq += 1
-
-    # 5. Ensure all referenced non-line equipment tags are listed as draft entities
-    content_lines = [
-        (pg, ln)
-        for pg, ln in line_records
-        if not ln.lower().startswith(("document:", "plant:", "reporting period:", "title:"))
-    ]
-    all_tags = {
-        m.upper()
-        for _, ln in content_lines
-        for m in EQUIPMENT_TAG_RE.findall(ln)
-    }
-    line_tags = {m.upper() for m in LINE_TAG_RE.findall(text)}
-    for tag in sorted(all_tags - line_tags):
-        if tag.startswith(NON_EQUIPMENT_PREFIXES):
-            continue
-        if tag not in entities_map:
-            ctx_pg, ctx_line = next(((pg, ln) for pg, ln in content_lines if tag in ln), (current_page, tag))
-            eq_type = _infer_equipment_type(tag, ctx_line)
-            entities_map[tag] = ExtractedEntityDraft(
-                id=tag,
-                name=tag,
-                equipment_type=eq_type,
-                description=f"Extracted from {filename}: {ctx_line[:120]}",
-                source_document=filename,
-                page=ctx_pg,
-                evidence=ctx_line,
-                confidence="verified" if not is_pdf else "uncertain",
-            )
-
-    # 6. If PDF P&ID yielded tags + line tags but NO explicit textual relationships,
-    # propose sequential candidate links marked UNCERTAIN requiring user review!
-    if is_pdf and not relationships:
-        ordered_eq_tags: List[str] = []
-        for _, ln in line_records:
-            for m in EQUIPMENT_TAG_RE.findall(ln):
-                tag = m.upper()
-                if tag not in line_tags and tag not in ordered_eq_tags:
-                    ordered_eq_tags.append(tag)
-        ordered_lines = [m.upper() for m in LINE_TAG_RE.findall(text)]
-        if len(ordered_eq_tags) >= 2:
-            warnings.append(
-                "No explicit directional connection verbs found in PDF text. "
-                "Proposed relationships are marked UNCERTAIN and disabled by default — inspect and confirm before ingesting."
-            )
-            for idx in range(len(ordered_eq_tags) - 1):
-                src = ordered_eq_tags[idx]
-                dst = ordered_eq_tags[idx + 1]
-                ltag = ordered_lines[idx] if idx < len(ordered_lines) else None
-                relationships.append(
-                    ExtractedRelationshipDraft(
-                        source=src,
-                        target=dst,
-                        type="CONNECTED_TO",
-                        line_tag=ltag,
-                        source_document=filename,
-                        page=1,
-                        evidence=f"Uncertain PDF tag sequence ({src}, {dst}" + (f", {ltag}" if ltag else "") + ")",
-                        confidence="uncertain",
-                        verified=False,
-                        include=False,
-                    )
-                )
-
-    return list(entities_map.values()), relationships, maintenance, safety_notes, doc_type, warnings
+    return entities, relationships, maintenance, safety_notes, hazop_items, inspections, sop_steps, warnings
 
 
 def _try_llm_enrich(
@@ -680,7 +484,7 @@ def _try_llm_enrich(
     relationships: List[ExtractedRelationshipDraft],
     safety_notes: List[ExtractedSafetyDraft],
 ) -> Tuple[List[ExtractedEntityDraft], List[ExtractedRelationshipDraft], List[ExtractedSafetyDraft], bool]:
-    """Optionally enrich text/PDF extraction via configured LLM, keeping only text-grounded evidence."""
+    """Optionally enrich extraction via configured LLM, keeping only text-grounded evidence."""
     if not (settings.openai_api_key.strip() or settings.gemini_api_key.strip()):
         return entities, relationships, safety_notes, False
 
@@ -733,12 +537,14 @@ def _try_llm_enrich(
                     ExtractedEntityDraft(
                         id=tag,
                         name=str(item.get("name") or tag),
-                        equipment_type=str(item.get("equipment_type") or _infer_equipment_type(tag)),
+                        equipment_type=str(item.get("equipment_type") or infer_equipment_type(tag)),
                         description=str(item.get("description") or ""),
                         specifications=item.get("specifications") if isinstance(item.get("specifications"), dict) else {},
                         source_document=filename,
+                        extraction_method="llm_grounded_extractor",
                         evidence=ev,
                         confidence="medium",
+                        confidence_score=0.75,
                     )
                 )
 
@@ -757,8 +563,10 @@ def _try_llm_enrich(
                         type=rtype,
                         line_tag=rel.get("line_tag"),
                         source_document=filename,
+                        extraction_method="llm_grounded_extractor",
                         evidence=ev,
                         confidence="medium",
+                        confidence_score=0.75,
                         verified=False,
                     )
                 )
@@ -774,12 +582,14 @@ def _try_llm_enrich(
                         id=f"SAF-LLM-{idx:03d}",
                         equipment_id=sn.get("equipment_id"),
                         title=str(sn.get("title") or "Safety Requirement"),
-                        hazard_type=str(sn.get("hazard_type") or _infer_hazard_type(req)),
-                        severity=str(sn.get("severity") or _infer_safety_severity(req)),
+                        hazard_type=str(sn.get("hazard_type") or infer_hazard_type(req)),
+                        severity=str(sn.get("severity") or infer_safety_severity(req)),
                         requirement=req,
                         source_document=filename,
+                        extraction_method="llm_grounded_extractor",
                         evidence=ev,
                         confidence="medium",
+                        confidence_score=0.75,
                     )
                 )
         return entities, relationships, safety_notes, True
@@ -788,59 +598,15 @@ def _try_llm_enrich(
         return entities, relationships, safety_notes, False
 
 
-def _parse_excel_content(file_bytes: bytes) -> Tuple[
-    str,
-    List[ExtractedEntityDraft],
-    List[ExtractedRelationshipDraft],
-    List[ExtractedMaintenanceDraft],
-    List[ExtractedSafetyDraft],
-    str,
-    List[str],
-]:
-    wb = load_workbook(filename=io.BytesIO(file_bytes), read_only=True, data_only=True)
-    all_entities: List[ExtractedEntityDraft] = []
-    all_rels: List[ExtractedRelationshipDraft] = []
-    all_maint: List[ExtractedMaintenanceDraft] = []
-    all_safety: List[ExtractedSafetyDraft] = []
-    warnings: List[str] = []
-    text_blocks: List[str] = []
-    detected_types: List[str] = []
-
-    try:
-        for sheet_name in wb.sheetnames:
-            ws = wb[sheet_name]
-            rows = list(ws.iter_rows(values_only=True))
-            if not rows:
-                continue
-            buf = io.StringIO()
-            writer = csv.writer(buf)
-            for row in rows:
-                if any(cell is not None and str(cell).strip() != "" for cell in row):
-                    writer.writerow(["" if c is None else str(c) for c in row])
-            sheet_csv = buf.getvalue().strip()
-            if not sheet_csv:
-                continue
-            text_blocks.append(f"--- Sheet: {sheet_name} ---\n{sheet_csv}")
-            ents, rels, maint, saf, dtype, s_warns = _parse_csv_content(sheet_csv)
-            all_entities.extend(ents)
-            all_rels.extend(rels)
-            all_maint.extend(maint)
-            all_safety.extend(saf)
-            detected_types.append(dtype)
-            warnings.extend(f"[{sheet_name}] {w}" for w in s_warns)
-    finally:
-        wb.close()
-
-    doc_type = detected_types[0] if len(detected_types) == 1 else "excel_workbook"
-    return "\n\n".join(text_blocks), all_entities, all_rels, all_maint, all_safety, doc_type, warnings
-
-
 def extract_document_preview(
     *,
     filename: str,
     file_bytes: bytes,
     upload_dir: Path,
     workspace_id: str = "default",
+    existing_equipment: Optional[List[EquipmentSummary]] = None,
+    doc_type_override: Optional[str] = None,
+    document_version: int = 1,
 ) -> IngestionPreviewResponse:
     suffix = Path(filename).suffix.lower()
     if suffix not in ALLOWED_EXTENSIONS:
@@ -856,20 +622,50 @@ def extract_document_preview(
 
     ws_upload_dir = upload_dir / workspace_id
     ws_upload_dir.mkdir(parents=True, exist_ok=True)
-    safe_name = Path(filename).name
-    doc_id = f"DOC-{Path(safe_name).stem}-{uuid.uuid4().hex[:6]}"
-    stored_path = ws_upload_dir / f"{doc_id}_{safe_name}"
+    raw_name = Path(filename).name
+    safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", raw_name).lstrip(".") or "uploaded_file"
+    doc_id = f"DOC-{Path(safe_name).stem[:24]}-{uuid.uuid4().hex[:6]}"
+    stored_path = (ws_upload_dir / f"{doc_id}_{safe_name}").resolve()
+    if ws_upload_dir.resolve() not in stored_path.parents:
+        raise ValueError("Invalid filename path.")
     stored_path.write_bytes(file_bytes)
 
     ocr_used = False
     warnings: List[str] = []
+    entities: List[ExtractedEntityDraft] = []
+    relationships: List[ExtractedRelationshipDraft] = []
+    maintenance: List[ExtractedMaintenanceDraft] = []
     safety_notes: List[ExtractedSafetyDraft] = []
+    hazop_items: List[HazopHazardDraft] = []
+    inspections: List[InspectionRecordDraft] = []
+    sop_steps: List[SopStepDraft] = []
+    classification = None
 
     if suffix == ".pdf":
-        extracted_text, ocr_used, pdf_warnings, extraction_method = _extract_pdf_text(file_bytes)
+        extracted_text, ocr_used, pdf_warnings, extraction_method, drawing_count = _extract_pdf_text_and_stats(file_bytes)
         warnings.extend(pdf_warnings)
-        entities, relationships, maintenance, safety_notes, doc_type, parse_warnings = _parse_text_content(
-            extracted_text, safe_name, is_pdf=True
+        classification = classify_document(
+            filename=safe_name,
+            text=extracted_text,
+            suffix=suffix,
+            pdf_drawing_count=drawing_count,
+        )
+        doc_type = doc_type_override or classification.document_type
+        (
+            entities,
+            relationships,
+            maintenance,
+            safety_notes,
+            hazop_items,
+            inspections,
+            sop_steps,
+            parse_warnings,
+        ) = _dispatch_text_or_pdf_extractor(
+            doc_type=doc_type,
+            filename=safe_name,
+            text=extracted_text,
+            file_bytes=file_bytes,
+            is_pdf=True,
         )
         warnings.extend(parse_warnings)
         entities, relationships, safety_notes, llm_used = _try_llm_enrich(
@@ -884,13 +680,25 @@ def extract_document_preview(
     elif suffix == ".json":
         extracted_text = file_bytes.decode("utf-8")
         extraction_method = "json_parser"
-        doc_type = "json_dataset"
-        entities, relationships, maintenance, safety_notes, parse_warnings = _parse_json_content(extracted_text)
+        classification = classify_document(filename=safe_name, text=extracted_text, suffix=suffix)
+        doc_type = doc_type_override or classification.document_type
+        entities, relationships, maintenance, safety_notes, parse_warnings = _parse_json_content(
+            extracted_text, safe_name
+        )
         warnings.extend(parse_warnings)
     elif suffix == ".csv":
         extracted_text = file_bytes.decode("utf-8")
         extraction_method = "csv_parser"
-        entities, relationships, maintenance, safety_notes, doc_type, parse_warnings = _parse_csv_content(extracted_text)
+        entities, relationships, maintenance, safety_notes, csv_dtype, parse_warnings, hdrs = _parse_csv_content(
+            extracted_text, safe_name
+        )
+        classification = classify_document(
+            filename=safe_name,
+            text=extracted_text,
+            suffix=suffix,
+            table_headers=hdrs,
+        )
+        doc_type = doc_type_override or csv_dtype
         warnings.extend(parse_warnings)
     elif suffix == ".xlsx":
         (
@@ -899,16 +707,39 @@ def extract_document_preview(
             relationships,
             maintenance,
             safety_notes,
-            doc_type,
+            xl_dtype,
             parse_warnings,
-        ) = _parse_excel_content(file_bytes)
+            hdrs,
+        ) = _parse_excel_content(file_bytes, safe_name)
         extraction_method = "openpyxl_excel_parser"
+        classification = classify_document(
+            filename=safe_name,
+            text=extracted_text,
+            suffix=suffix,
+            table_headers=hdrs,
+        )
+        doc_type = doc_type_override or xl_dtype
         warnings.extend(parse_warnings)
     else:  # .txt
         extracted_text = file_bytes.decode("utf-8")
         extraction_method = "text_parser"
-        entities, relationships, maintenance, safety_notes, doc_type, parse_warnings = _parse_text_content(
-            extracted_text, safe_name, is_pdf=False
+        classification = classify_document(filename=safe_name, text=extracted_text, suffix=suffix)
+        doc_type = doc_type_override or classification.document_type
+        (
+            entities,
+            relationships,
+            maintenance,
+            safety_notes,
+            hazop_items,
+            inspections,
+            sop_steps,
+            parse_warnings,
+        ) = _dispatch_text_or_pdf_extractor(
+            doc_type=doc_type,
+            filename=safe_name,
+            text=extracted_text,
+            file_bytes=None,
+            is_pdf=False,
         )
         warnings.extend(parse_warnings)
         entities, relationships, safety_notes, llm_used = _try_llm_enrich(
@@ -921,9 +752,40 @@ def extract_document_preview(
         if llm_used:
             extraction_method = f"{extraction_method}+llm"
 
-    for item in (*entities, *relationships, *maintenance, *safety_notes):
+    if classification and classification.needs_confirmation:
+        warnings.insert(
+            0,
+            f"Document classification confidence is low ({classification.confidence:.0%}). "
+            f"Please confirm or override document type '{doc_type}' before committing.",
+        )
+
+    # Cross-document entity resolution against existing workspace equipment
+    entities, resolution_candidates = resolve_entities_against_workspace(
+        entities, existing_equipment or []
+    )
+    ambiguous_count = sum(1 for c in resolution_candidates if c.status == "ambiguous")
+    if ambiguous_count:
+        warnings.append(
+            f"{ambiguous_count} entity resolution match(es) are ambiguous across documents and require engineer confirmation."
+        )
+
+    for item in (*entities, *relationships, *maintenance, *safety_notes, *hazop_items, *inspections, *sop_steps):
         if not item.source_document:
             item.source_document = safe_name
+        if hasattr(item, "document_version"):
+            item.document_version = document_version
+
+    conflicts = detect_specification_conflicts(
+        entities,
+        existing_equipment or [],
+        incoming_source=safe_name,
+        incoming_version=document_version,
+    )
+    if conflicts:
+        warnings.append(
+            f"{len(conflicts)} specification conflict(s) detected against existing verified Relate values; "
+            "engineer resolution required before updating production graph."
+        )
 
     preview_text = extracted_text[:1200] + ("..." if len(extracted_text) > 1200 else "")
     return IngestionPreviewResponse(
@@ -936,6 +798,8 @@ def extract_document_preview(
         ocr_used=ocr_used,
         processing_status="pending_review",
         workspace_id=workspace_id,
+        document_version=document_version,
+        classification=classification,
         warnings=warnings,
         extracted_text_preview=preview_text,
         extracted_text=extracted_text,
@@ -943,4 +807,9 @@ def extract_document_preview(
         relationships=relationships,
         maintenance_records=maintenance,
         safety_notes=safety_notes,
+        hazop_items=hazop_items,
+        inspection_records=inspections,
+        sop_steps=sop_steps,
+        resolution_candidates=resolution_candidates,
+        conflicts=conflicts,
     )

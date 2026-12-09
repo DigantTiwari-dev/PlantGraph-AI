@@ -3,13 +3,27 @@ from __future__ import annotations
 from typing import List, Optional
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
 
+from app.agent.checkpointing import get_checkpointer
 from app.agent.graph_agent import run_agent_query
+from app.agent.memory import delete_memory, list_memories, store_memory_record, update_memory
 from app.auth.dependencies import get_current_user
 from app.database.relate_client import RelateDatabaseError, relate_client
 from app.schemas.models import (
+    ActionExecuteRequest,
+    ActionExecuteResponse,
+    ActionStageRequest,
+    ActionStageResponse,
+    AgentMemoryCreateRequest,
+    AgentMemoryItem,
+    AgentMemoryUpdateRequest,
     AgentQueryRequest,
     AgentQueryResponse,
+    AuditLogItem,
+    ConversationHistoryResponse,
+    ConversationThreadItem,
     DashboardStatsResponse,
+    DeletionImpactReport,
+    DeletionImpactRequest,
     DocumentItem,
     EquipmentSummary,
     GraphPayload,
@@ -18,10 +32,12 @@ from app.schemas.models import (
     IngestionPreviewResponse,
     MaintenanceRecordItem,
     MultiUploadResponse,
+    RecordSummaryItem,
     SafetyNoteItem,
     UserProfile,
 )
-from app.services import plant_service
+from app.services import plant_service, record_management
+from app.services.audit_service import audit_store
 
 router = APIRouter(prefix="/api")
 
@@ -141,9 +157,57 @@ def query_agent(
     current_user: UserProfile = Depends(get_current_user),
 ):
     try:
-        return run_agent_query(payload.question, workspace_id=current_user.workspace_id)
+        return run_agent_query(
+            payload.question,
+            workspace_id=current_user.workspace_id,
+            user_id=current_user.id,
+            thread_id=payload.thread_id,
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
     except RelateDatabaseError as exc:
         raise HTTPException(status_code=503, detail=f"Relate query failed: {exc}") from exc
+
+
+@router.get("/agent/threads", response_model=list[ConversationThreadItem])
+def list_agent_threads(current_user: UserProfile = Depends(get_current_user)):
+    saver = get_checkpointer()
+    return saver.list_user_threads(
+        workspace_id=current_user.workspace_id,
+        user_id=current_user.id,
+    )
+
+
+@router.get("/agent/threads/{thread_id}", response_model=ConversationHistoryResponse)
+def get_agent_thread_history(
+    thread_id: str,
+    current_user: UserProfile = Depends(get_current_user),
+):
+    saver = get_checkpointer()
+    msgs = saver.get_user_thread_messages(
+        workspace_id=current_user.workspace_id,
+        user_id=current_user.id,
+        thread_id=thread_id,
+    )
+    if msgs is None:
+        raise HTTPException(status_code=404, detail=f"Conversation thread '{thread_id}' not found.")
+    return ConversationHistoryResponse(thread_id=thread_id, messages=msgs)
+
+
+@router.delete("/agent/threads/{thread_id}")
+def delete_agent_thread(
+    thread_id: str,
+    current_user: UserProfile = Depends(get_current_user),
+):
+    saver = get_checkpointer()
+    deleted = saver.delete_user_thread(
+        workspace_id=current_user.workspace_id,
+        user_id=current_user.id,
+        thread_id=thread_id,
+    )
+    if not deleted:
+        raise HTTPException(status_code=404, detail=f"Conversation thread '{thread_id}' not found.")
+    return {"status": "deleted", "thread_id": thread_id}
 
 
 async def _handle_preview_upload(
@@ -241,6 +305,26 @@ def get_document(document_id: str, current_user: UserProfile = Depends(get_curre
     return doc
 
 
+@router.post("/documents/{document_id}/reclassify", response_model=IngestionPreviewResponse)
+def reclassify_document(
+    document_id: str,
+    document_type: str = Query(..., min_length=2),
+    current_user: UserProfile = Depends(get_current_user),
+):
+    try:
+        preview = plant_service.reclassify_document_draft(
+            document_id,
+            document_type,
+            workspace_id=current_user.workspace_id,
+            user_id=current_user.id,
+        )
+    except RelateDatabaseError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    if preview is None:
+        raise HTTPException(status_code=404, detail=f"Document '{document_id}' not found.")
+    return preview
+
+
 @router.post("/documents/{document_id}/reject")
 def reject_document(document_id: str, current_user: UserProfile = Depends(get_current_user)):
     try:
@@ -322,3 +406,197 @@ def get_safety_notes(
         )
     except RelateDatabaseError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@router.get("/memory", response_model=list[AgentMemoryItem])
+def list_user_memories(
+    category: Optional[str] = Query(default=None),
+    equipment_id: Optional[str] = Query(default=None),
+    current_user: UserProfile = Depends(get_current_user),
+):
+    try:
+        return [
+            AgentMemoryItem(**m)
+            for m in list_memories(
+                workspace_id=current_user.workspace_id,
+                user_id=current_user.id,
+                category=category,
+                equipment_id=equipment_id,
+            )
+        ]
+    except RelateDatabaseError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@router.post("/memory", response_model=AgentMemoryItem)
+def create_user_memory(
+    payload: AgentMemoryCreateRequest,
+    current_user: UserProfile = Depends(get_current_user),
+):
+    try:
+        rec = store_memory_record(
+            workspace_id=current_user.workspace_id,
+            user_id=current_user.id,
+            category=payload.category,
+            summary=payload.summary,
+            equipment_ids=payload.equipment_ids,
+            document_names=payload.document_names,
+            source_thread_id=payload.source_thread_id,
+        )
+    except RelateDatabaseError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    if rec is None:
+        raise HTTPException(status_code=400, detail="Memory summary is trivial or too short.")
+    return AgentMemoryItem(**rec)
+
+
+@router.patch("/memory/{memory_id}", response_model=AgentMemoryItem)
+def edit_user_memory(
+    memory_id: str,
+    payload: AgentMemoryUpdateRequest,
+    current_user: UserProfile = Depends(get_current_user),
+):
+    try:
+        rec = update_memory(
+            memory_id=memory_id,
+            workspace_id=current_user.workspace_id,
+            user_id=current_user.id,
+            summary=payload.summary,
+            category=payload.category,
+            status=payload.status,
+        )
+    except RelateDatabaseError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    if rec is None:
+        raise HTTPException(status_code=404, detail=f"Memory '{memory_id}' not found.")
+    return AgentMemoryItem(**rec)
+
+
+@router.delete("/memory/{memory_id}")
+def remove_user_memory(
+    memory_id: str,
+    current_user: UserProfile = Depends(get_current_user),
+):
+    try:
+        deleted = delete_memory(
+            memory_id=memory_id,
+            workspace_id=current_user.workspace_id,
+            user_id=current_user.id,
+        )
+    except RelateDatabaseError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    if not deleted:
+        raise HTTPException(status_code=404, detail=f"Memory '{memory_id}' not found.")
+    return {"status": "deleted", "memory_id": memory_id}
+
+
+@router.get("/records", response_model=list[RecordSummaryItem])
+def list_records(
+    category: Optional[str] = Query(default=None),
+    search: Optional[str] = Query(default=None),
+    entity_type: Optional[str] = Query(default=None),
+    document: Optional[str] = Query(default=None),
+    review_status: Optional[str] = Query(default=None),
+    include_archived: bool = Query(default=True),
+    only_archived: bool = Query(default=False),
+    date_from: Optional[str] = Query(default=None),
+    date_to: Optional[str] = Query(default=None),
+    current_user: UserProfile = Depends(get_current_user),
+):
+    try:
+        return record_management.list_workspace_records(
+            workspace_id=current_user.workspace_id,
+            user_id=current_user.id,
+            category=category,
+            search=search,
+            entity_type=entity_type,
+            document=document,
+            review_status=review_status,
+            include_archived=include_archived,
+            only_archived=only_archived,
+            date_from=date_from,
+            date_to=date_to,
+        )
+    except RelateDatabaseError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@router.post("/records/impact", response_model=DeletionImpactReport)
+def analyze_records_impact(
+    payload: DeletionImpactRequest,
+    current_user: UserProfile = Depends(get_current_user),
+):
+    try:
+        return record_management.compute_impact_for_request(
+            workspace_id=current_user.workspace_id,
+            user_id=current_user.id,
+            category=payload.category,
+            target_ids=payload.target_ids,
+            scope=payload.scope,
+            action_type=payload.action_type,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RelateDatabaseError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@router.post("/records/stage-action", response_model=ActionStageResponse)
+def stage_records_action(
+    payload: ActionStageRequest,
+    current_user: UserProfile = Depends(get_current_user),
+):
+    try:
+        return record_management.stage_record_action(
+            req=payload,
+            workspace_id=current_user.workspace_id,
+            user_id=current_user.id,
+            user_email=current_user.email,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RelateDatabaseError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+def _execute_staged_impl(payload: ActionExecuteRequest, current_user: UserProfile) -> ActionExecuteResponse:
+    try:
+        res = record_management.execute_staged_action(
+            req=payload,
+            workspace_id=current_user.workspace_id,
+            user_id=current_user.id,
+            user_email=current_user.email,
+        )
+    except record_management.ScopeConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RelateDatabaseError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    if res is None:
+        raise HTTPException(status_code=404, detail="Staged confirmation token not found for your user/workspace.")
+    return res
+
+
+@router.post("/records/execute-action", response_model=ActionExecuteResponse)
+def execute_records_action(
+    payload: ActionExecuteRequest,
+    current_user: UserProfile = Depends(get_current_user),
+):
+    return _execute_staged_impl(payload, current_user)
+
+
+@router.post("/agent/actions/confirm", response_model=ActionExecuteResponse)
+def confirm_agent_staged_action(
+    payload: ActionExecuteRequest,
+    current_user: UserProfile = Depends(get_current_user),
+):
+    return _execute_staged_impl(payload, current_user)
+
+
+@router.get("/audit", response_model=list[AuditLogItem])
+def get_audit_logs(
+    limit: int = Query(default=100, ge=1, le=500),
+    current_user: UserProfile = Depends(get_current_user),
+):
+    return audit_store.list_audit_logs(workspace_id=current_user.workspace_id, limit=limit)

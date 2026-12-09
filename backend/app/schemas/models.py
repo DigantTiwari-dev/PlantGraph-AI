@@ -41,6 +41,7 @@ class EquipmentSummary(BaseModel):
     location: str = ""
     specifications: Dict[str, Any] = Field(default_factory=dict)
     source_document: Optional[str] = None
+    document_version: int = 1
     open_maintenance_count: int = 0
     highest_severity: Optional[str] = None
 
@@ -129,6 +130,7 @@ class DashboardStatsResponse(BaseModel):
 
 class AgentQueryRequest(BaseModel):
     question: str = Field(..., min_length=2, max_length=1000)
+    thread_id: Optional[str] = Field(default=None, max_length=120)
 
 
 class AgentStep(BaseModel):
@@ -139,7 +141,7 @@ class AgentStep(BaseModel):
 
 
 class EvidenceReference(BaseModel):
-    type: str  # equipment, maintenance, document, relationship
+    type: str  # equipment, maintenance, document, relationship, safety
     id: str
     title: str
     detail: str
@@ -147,16 +149,83 @@ class EvidenceReference(BaseModel):
     page: Optional[int] = None
 
 
+class AgentMemoryItem(BaseModel):
+    id: str
+    workspace_id: str
+    user_id: str
+    category: str = "observation"
+    summary: str
+    equipment_ids: List[str] = Field(default_factory=list)
+    document_names: List[str] = Field(default_factory=list)
+    source_thread_id: str = ""
+    source_threads: List[str] = Field(default_factory=list)
+    status: str = "active"
+    created_at: str = ""
+    updated_at: str = ""
+    consolidated_count: int = 1
+
+
+class AgentMemoryCreateRequest(BaseModel):
+    category: str = "observation"
+    summary: str = Field(..., min_length=8)
+    equipment_ids: List[str] = Field(default_factory=list)
+    document_names: List[str] = Field(default_factory=list)
+    source_thread_id: str = ""
+
+
+class AgentMemoryUpdateRequest(BaseModel):
+    summary: Optional[str] = Field(default=None, min_length=8)
+    category: Optional[str] = None
+    status: Optional[str] = None
+
+
+class PendingActionPreview(BaseModel):
+    action_token: str
+    action_type: str  # archive | delete | restore | archive_category | delete_category
+    category: str
+    scope_description: str
+    target_ids: List[str] = Field(default_factory=list)
+    total_targeted: int = 0
+    impact_summary: str = ""
+    direct_dependencies: int = 0
+    indirect_dependencies: int = 0
+    affected_relationships: int = 0
+    affected_documents: int = 0
+    affected_memories: int = 0
+    preserved_records: List[str] = Field(default_factory=list)
+    restorable: bool = False
+    requires_confirmation: bool = True
+    status: str = "pending_confirmation"  # pending_confirmation | executed | cancelled
+
+
 class AgentQueryResponse(BaseModel):
     question: str
     answer: str
+    thread_id: str = ""
+    conversation_turns: int = 1
     mode: str  # "llm" or "deterministic_fallback"
+    needs_clarification: bool = False
+    plan: List[str] = Field(default_factory=list)
+    pending_action: Optional[PendingActionPreview] = None
     steps: List[AgentStep]
     cypher_queries: List[str]
     highlighted_node_ids: List[str]
     highlighted_edge_ids: List[str]
     evidence: List[EvidenceReference]
+    recalled_memories: List[AgentMemoryItem] = Field(default_factory=list)
     graph_context: Optional[GraphPayload] = None
+
+
+class ConversationThreadItem(BaseModel):
+    thread_id: str
+    title: str
+    created_at: str
+    updated_at: str
+
+
+class ConversationHistoryResponse(BaseModel):
+    thread_id: str
+    messages: List[Dict[str, Any]] = Field(default_factory=list)
 
 
 class ExtractedEntityDraft(BaseModel):
@@ -167,10 +236,15 @@ class ExtractedEntityDraft(BaseModel):
     status: str = "Operational"
     location: str = ""
     specifications: Dict[str, Any] = Field(default_factory=dict)
+    aliases: List[str] = Field(default_factory=list)
     source_document: Optional[str] = None
     page: Optional[int] = None
+    bbox: Optional[List[float]] = None
+    extraction_method: str = ""
     evidence: str = ""
     confidence: str = "verified"
+    confidence_score: float = 1.0
+    review_status: str = "pending"
     approval_status: str = "pending"  # pending | approved | rejected
     include: bool = True
 
@@ -182,9 +256,13 @@ class ExtractedRelationshipDraft(BaseModel):
     line_tag: Optional[str] = None
     source_document: Optional[str] = None
     page: Optional[int] = None
+    bbox: Optional[List[float]] = None
+    extraction_method: str = ""
     evidence: str = ""
-    confidence: str = "verified"  # "verified" or "uncertain"
+    confidence: str = "verified"  # "verified" | "medium" | "uncertain"
+    confidence_score: float = 1.0
     verified: bool = True
+    review_status: str = "pending"
     approval_status: str = "pending"
     include: bool = True
 
@@ -199,8 +277,11 @@ class ExtractedMaintenanceDraft(BaseModel):
     recommended_action: str = ""
     source_document: Optional[str] = None
     page: Optional[int] = None
+    extraction_method: str = ""
     evidence: str = ""
     confidence: str = "verified"
+    confidence_score: float = 1.0
+    review_status: str = "pending"
     approval_status: str = "pending"
     include: bool = True
 
@@ -214,10 +295,99 @@ class ExtractedSafetyDraft(BaseModel):
     requirement: str
     source_document: Optional[str] = None
     page: Optional[int] = None
+    extraction_method: str = ""
+    evidence: str = ""
+    confidence: str = "verified"
+    confidence_score: float = 1.0
+    review_status: str = "pending"
+    approval_status: str = "pending"
+    include: bool = True
+
+
+class HazopHazardDraft(BaseModel):
+    id: str
+    process_node: str = ""
+    equipment_id: Optional[str] = None
+    deviation: str = ""
+    hazard: str
+    cause: str = ""
+    consequence: str = ""
+    safeguard: str = ""
+    recommendation: str = ""
+    severity: str = "Medium"
+    source_document: Optional[str] = None
+    page: Optional[int] = None
     evidence: str = ""
     confidence: str = "verified"
     approval_status: str = "pending"
     include: bool = True
+
+
+class InspectionRecordDraft(BaseModel):
+    id: str
+    equipment_id: str
+    finding: str
+    defect: str = ""
+    severity: str = "Medium"
+    status: str = "Open"
+    inspection_date: str = ""
+    recommendation: str = ""
+    source_document: Optional[str] = None
+    page: Optional[int] = None
+    evidence: str = ""
+    confidence: str = "verified"
+    approval_status: str = "pending"
+    include: bool = True
+
+
+class SopStepDraft(BaseModel):
+    id: str
+    procedure_name: str = ""
+    step_number: int = 1
+    equipment_id: Optional[str] = None
+    instruction: str
+    operating_limits: str = ""
+    warnings: str = ""
+    source_document: Optional[str] = None
+    page: Optional[int] = None
+    evidence: str = ""
+    confidence: str = "verified"
+    approval_status: str = "pending"
+    include: bool = True
+
+
+class ClassificationInfo(BaseModel):
+    document_type: str
+    confidence: float
+    needs_confirmation: bool = False
+    signals: List[str] = Field(default_factory=list)
+
+
+class EntityResolutionCandidate(BaseModel):
+    extracted_id: str
+    extracted_name: str
+    matched_equipment_id: Optional[str] = None
+    matched_equipment_name: Optional[str] = None
+    match_confidence: float = 0.0
+    status: str = "new"  # exact | ambiguous | new
+    reason: str = ""
+    resolved_id: str = ""
+    approved_merge: bool = False
+
+
+class SpecificationConflictItem(BaseModel):
+    id: str
+    equipment_id: str
+    spec_key: str
+    existing_value: Any
+    existing_source: str = ""
+    existing_version: int = 1
+    incoming_value: Any
+    incoming_source: str = ""
+    incoming_version: int = 2
+    incoming_page: Optional[int] = None
+    evidence: str = ""
+    resolution: str = "pending"  # pending | keep_existing | accept_incoming
 
 
 class SafetyNoteItem(BaseModel):
@@ -243,6 +413,8 @@ class IngestionPreviewResponse(BaseModel):
     ocr_used: bool = False
     processing_status: str = "pending_review"
     workspace_id: str = "default"
+    document_version: int = 1
+    classification: Optional[ClassificationInfo] = None
     warnings: List[str] = Field(default_factory=list)
     extracted_text_preview: str
     extracted_text: str
@@ -250,6 +422,11 @@ class IngestionPreviewResponse(BaseModel):
     relationships: List[ExtractedRelationshipDraft]
     maintenance_records: List[ExtractedMaintenanceDraft]
     safety_notes: List[ExtractedSafetyDraft] = Field(default_factory=list)
+    hazop_items: List[HazopHazardDraft] = Field(default_factory=list)
+    inspection_records: List[InspectionRecordDraft] = Field(default_factory=list)
+    sop_steps: List[SopStepDraft] = Field(default_factory=list)
+    resolution_candidates: List[EntityResolutionCandidate] = Field(default_factory=list)
+    conflicts: List[SpecificationConflictItem] = Field(default_factory=list)
 
 
 class MultiUploadResponse(BaseModel):
@@ -265,10 +442,16 @@ class IngestionConfirmRequest(BaseModel):
     extracted_text: str
     plant_id: str = "PLANT-01"
     plant_name: str = "Demo Water Treatment Plant"
+    document_version: int = 1
     entities: List[ExtractedEntityDraft] = Field(default_factory=list)
     relationships: List[ExtractedRelationshipDraft] = Field(default_factory=list)
     maintenance_records: List[ExtractedMaintenanceDraft] = Field(default_factory=list)
     safety_notes: List[ExtractedSafetyDraft] = Field(default_factory=list)
+    hazop_items: List[HazopHazardDraft] = Field(default_factory=list)
+    inspection_records: List[InspectionRecordDraft] = Field(default_factory=list)
+    sop_steps: List[SopStepDraft] = Field(default_factory=list)
+    resolution_candidates: List[EntityResolutionCandidate] = Field(default_factory=list)
+    conflicts: List[SpecificationConflictItem] = Field(default_factory=list)
 
 
 class IngestionConfirmResponse(BaseModel):
@@ -281,3 +464,108 @@ class IngestionConfirmResponse(BaseModel):
     ingested_relationships: int
     ingested_maintenance_records: int
     ingested_safety_notes: int = 0
+    ingested_hazop_items: int = 0
+    ingested_inspection_records: int = 0
+    ingested_sop_steps: int = 0
+
+
+class RecordSummaryItem(BaseModel):
+    id: str
+    name: str
+    category: str
+    entity_type: str = ""
+    workspace_id: str
+    source_document: Optional[str] = None
+    created_at: Optional[str] = None
+    review_status: str = "verified"
+    archived: bool = False
+    archived_at: Optional[str] = None
+    dependency_count: int = 0
+    details: Dict[str, Any] = Field(default_factory=dict)
+
+
+class DependencyBreakdown(BaseModel):
+    connected_equipment: int = 0
+    pipelines: int = 0
+    relationships: int = 0
+    documents: int = 0
+    maintenance_records: int = 0
+    inspection_records: int = 0
+    hazop_hazards: int = 0
+    safety_safeguards: int = 0
+    safety_notes: int = 0
+    specifications: int = 0
+    agent_memories: int = 0
+    conversation_threads: int = 0
+
+
+class DeletionImpactRequest(BaseModel):
+    category: str
+    target_ids: List[str] = Field(default_factory=list)
+    scope: str = "specific"  # specific | category | workspace
+    action_type: str = "delete"  # archive | delete | restore
+
+
+class DeletionImpactReport(BaseModel):
+    workspace_id: str
+    category: str
+    scope: str
+    action_type: str
+    selected_records: List[RecordSummaryItem] = Field(default_factory=list)
+    total_selected: int = 0
+    total_affected_dependencies: int = 0
+    direct_dependencies: List[Dict[str, Any]] = Field(default_factory=list)
+    indirect_dependencies: List[Dict[str, Any]] = Field(default_factory=list)
+    breakdown: DependencyBreakdown = Field(default_factory=DependencyBreakdown)
+    invalidated_relationships: List[str] = Field(default_factory=list)
+    preserved_records: List[str] = Field(default_factory=list)
+    warnings: List[str] = Field(default_factory=list)
+    restorable: bool = False
+    summary_text: str = ""
+
+
+class ActionStageRequest(BaseModel):
+    category: str
+    target_ids: List[str] = Field(default_factory=list)
+    scope: str = "specific"
+    action_type: str = "delete"
+
+
+class ActionStageResponse(BaseModel):
+    action_token: str
+    impact: DeletionImpactReport
+    preview: PendingActionPreview
+
+
+class ActionExecuteRequest(BaseModel):
+    action_token: str
+    confirm: bool = True
+    action_type_override: Optional[str] = None
+    cascade_dependents: bool = False
+
+
+class ActionExecuteResponse(BaseModel):
+    status: str
+    action_type: str
+    category: str
+    affected_count: int
+    verified_remaining: int
+    preserved_count: int = 0
+    audit_id: str
+    message: str
+
+
+class AuditLogItem(BaseModel):
+    id: str
+    workspace_id: str
+    user_id: str
+    user_email: str = ""
+    action_type: str
+    category: str
+    scope: str
+    target_ids: List[str] = Field(default_factory=list)
+    affected_count: int = 0
+    verified_remaining: int = 0
+    status: str
+    details: str = ""
+    created_at: str = ""

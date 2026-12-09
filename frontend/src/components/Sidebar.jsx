@@ -4,6 +4,7 @@ import {
   Bot,
   Database,
   FileUp,
+  FolderCog,
   LayoutDashboard,
   LogOut,
   Network,
@@ -16,6 +17,7 @@ const NAV_ITEMS = [
   { id: 'graph', label: 'Graph Explorer', icon: Network },
   { id: 'ingestion', label: 'Document Ingestion', icon: FileUp },
   { id: 'maintenance', label: 'Maintenance', icon: Wrench },
+  { id: 'records', label: 'Data & Records', icon: FolderCog },
 ]
 
 export default function Sidebar({ activePage, onNavigate, health, user, onLogout }) {
