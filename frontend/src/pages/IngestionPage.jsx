@@ -1,19 +1,40 @@
 import React, { useEffect, useRef, useState } from 'react'
 import {
   AlertTriangle,
+  Ban,
+  Check,
   CheckCircle2,
+  Eye,
   FileText,
   FileUp,
   Loader2,
+  ShieldAlert,
   ShieldCheck,
+  Trash2,
   UploadCloud,
+  X,
 } from 'lucide-react'
 import {
   confirmIngestion,
+  deleteDocument,
+  fetchDocumentDetail,
   fetchDocuments,
-  previewIngestion,
+  rejectDocument,
+  uploadDocuments,
 } from '../services/api'
 import { SeverityBadge, StatusBadge } from '../components/StatusBadge'
+
+const EQUIPMENT_TYPES = [
+  'Tank',
+  'Pump',
+  'Valve',
+  'Filter',
+  'Pipeline',
+  'Compressor',
+  'HeatExchanger',
+  'Equipment',
+]
+const REL_TYPES = ['FEEDS', 'DISCHARGES_TO', 'CONNECTED_TO']
 
 export default function IngestionPage({ onGraphUpdated }) {
   const fileInputRef = useRef(null)
@@ -25,6 +46,8 @@ export default function IngestionPage({ onGraphUpdated }) {
   const [preview, setPreview] = useState(null)
   const [ingestResult, setIngestResult] = useState(null)
   const [documents, setDocuments] = useState([])
+  const [batchQueue, setBatchQueue] = useState([])
+  const [uploadErrors, setUploadErrors] = useState([])
 
   const loadDocuments = async () => {
     try {
@@ -39,50 +62,136 @@ export default function IngestionPage({ onGraphUpdated }) {
     loadDocuments()
   }, [])
 
-  const handleFile = async (file) => {
-    if (!file) return
+  const handleFiles = async (fileList) => {
+    const selected = Array.from(fileList || []).filter(Boolean)
+    if (selected.length === 0) return
     setError(null)
+    setUploadErrors([])
     setIngestResult(null)
     setPreview(null)
     setUploading(true)
     setUploadProgress(0)
     try {
-      const data = await previewIngestion(file, (evt) => {
+      const data = await uploadDocuments(selected, (evt) => {
         if (evt.total) {
           setUploadProgress(Math.round((evt.loaded / evt.total) * 100))
         }
       })
-      setPreview(data)
+      const docs = data.documents || []
+      setBatchQueue(docs)
+      setUploadErrors(data.errors || [])
+      if (docs.length > 0) {
+        setPreview(docs[0])
+      }
+      await loadDocuments()
     } catch (err) {
-      setError(err.response?.data?.detail || err.message || 'Extraction preview failed')
+      setError(err.response?.data?.detail || err.message || 'Upload & extraction failed')
     } finally {
       setUploading(false)
     }
   }
 
-  const toggleEntity = (idx) => {
-    setPreview((prev) => ({
-      ...prev,
-      entities: prev.entities.map((e, i) => (i === idx ? { ...e, include: !e.include } : e)),
-    }))
+  const handleOpenDocument = async (docId) => {
+    setError(null)
+    setIngestResult(null)
+    try {
+      const detail = await fetchDocumentDetail(docId)
+      if (detail.draft_preview) {
+        setPreview(detail.draft_preview)
+      } else {
+        setPreview({
+          document_id: detail.id,
+          filename: detail.filename,
+          document_type: detail.document_type,
+          source_path: detail.source_path,
+          file_size_bytes: detail.file_size_bytes || detail.extracted_text.length,
+          extraction_method: detail.extraction_method || 'stored_document',
+          ocr_used: false,
+          processing_status: detail.processing_status,
+          workspace_id: detail.workspace_id,
+          warnings: detail.warnings || [],
+          extracted_text_preview: (detail.extracted_text || '').slice(0, 1200),
+          extracted_text: detail.extracted_text || '',
+          entities: [],
+          relationships: [],
+          maintenance_records: [],
+          safety_notes: [],
+        })
+      }
+    } catch (err) {
+      setError(err.response?.data?.detail || err.message || 'Failed to load document')
+    }
   }
 
-  const toggleRelationship = (idx) => {
+  const handleDeleteDocument = async (docId, filename) => {
+    setError(null)
+    try {
+      await deleteDocument(docId)
+      if (preview?.document_id === docId) {
+        setPreview(null)
+      }
+      setBatchQueue((prev) => prev.filter((d) => d.document_id !== docId))
+      await loadDocuments()
+      onGraphUpdated?.()
+    } catch (err) {
+      setError(err.response?.data?.detail || err.message || `Failed to delete ${filename}`)
+    }
+  }
+
+  const updateCollectionItem = (collectionKey, idx, patch) => {
     setPreview((prev) => ({
       ...prev,
-      relationships: prev.relationships.map((r, i) =>
-        i === idx ? { ...r, include: !r.include, verified: !r.include ? true : r.verified } : r
+      [collectionKey]: (prev[collectionKey] || []).map((item, i) =>
+        i === idx ? { ...item, ...patch } : item
       ),
     }))
   }
 
-  const toggleMaintenance = (idx) => {
+  const setApproval = (collectionKey, idx, status) => {
+    const approved = status === 'approved'
+    updateCollectionItem(collectionKey, idx, {
+      approval_status: status,
+      include: approved,
+      ...(collectionKey === 'relationships' ? { verified: approved } : {}),
+    })
+  }
+
+  const approveAllVerified = () => {
     setPreview((prev) => ({
       ...prev,
-      maintenance_records: prev.maintenance_records.map((m, i) =>
-        i === idx ? { ...m, include: !m.include } : m
+      entities: prev.entities.map((e) =>
+        e.confidence !== 'uncertain'
+          ? { ...e, approval_status: 'approved', include: true }
+          : e
       ),
+      relationships: prev.relationships.map((r) =>
+        r.confidence !== 'uncertain'
+          ? { ...r, approval_status: 'approved', include: true, verified: true }
+          : r
+      ),
+      maintenance_records: prev.maintenance_records.map((m) => ({
+        ...m,
+        approval_status: 'approved',
+        include: true,
+      })),
+      safety_notes: (prev.safety_notes || []).map((s) => ({
+        ...s,
+        approval_status: 'approved',
+        include: true,
+      })),
     }))
+  }
+
+  const handleRejectDocument = async () => {
+    if (!preview) return
+    setError(null)
+    try {
+      await rejectDocument(preview.document_id)
+      setPreview(null)
+      await loadDocuments()
+    } catch (err) {
+      setError(err.response?.data?.detail || err.message || 'Failed to reject document')
+    }
   }
 
   const handleConfirm = async () => {
@@ -99,6 +208,7 @@ export default function IngestionPage({ onGraphUpdated }) {
         entities: preview.entities,
         relationships: preview.relationships,
         maintenance_records: preview.maintenance_records,
+        safety_notes: preview.safety_notes || [],
       })
       setIngestResult(res)
       await loadDocuments()
@@ -113,9 +223,11 @@ export default function IngestionPage({ onGraphUpdated }) {
   return (
     <div className="p-6 lg:p-8 max-w-7xl mx-auto space-y-6">
       <div>
-        <h2 className="text-xl font-semibold text-slate-100">Document Ingestion Pipeline</h2>
+        <h2 className="text-xl font-semibold text-slate-100">
+          Document Upload & Extraction Review
+        </h2>
         <p className="text-sm text-slate-400 mt-0.5">
-          Upload P&ID PDFs, datasheets, CSVs, JSON datasets, or maintenance reports. Inspect and confirm extracted entities and uncertain relationships before committing to Relate.
+          Upload P&IDs, datasheets, maintenance reports, CSV, JSON, or Excel files. Review, edit, approve, or reject extracted items before committing verified data to Relate.
         </p>
       </div>
 
@@ -128,7 +240,7 @@ export default function IngestionPage({ onGraphUpdated }) {
         onDrop={(e) => {
           e.preventDefault()
           setDragging(false)
-          handleFile(e.dataTransfer.files?.[0])
+          handleFiles(e.dataTransfer.files)
         }}
         onClick={() => fileInputRef.current?.click()}
         className={`rounded-xl border-2 border-dashed p-8 text-center transition-colors cursor-pointer ${
@@ -140,16 +252,18 @@ export default function IngestionPage({ onGraphUpdated }) {
         <input
           ref={fileInputRef}
           type="file"
-          accept=".pdf,.csv,.json,.txt"
+          multiple
+          accept=".pdf,.csv,.json,.txt,.xlsx"
           className="hidden"
-          onChange={(e) => handleFile(e.target.files?.[0])}
+          onChange={(e) => handleFiles(e.target.files)}
         />
         <UploadCloud className="w-9 h-9 text-cyan-400 mx-auto" />
         <p className="mt-3 text-sm font-medium text-slate-200">
-          Drag & drop a document here, or click to select
+          Drag & drop one or more documents here, or click to select
         </p>
         <p className="mt-1 text-xs text-slate-400">
-          Supported formats: <span className="font-mono text-slate-300">.pdf, .csv, .json, .txt</span> (max 15 MB)
+          Supported formats:{' '}
+          <span className="font-mono text-slate-300">.pdf, .csv, .json, .txt, .xlsx</span> (max 15 MB each)
         </p>
 
         {uploading && (
@@ -162,11 +276,42 @@ export default function IngestionPage({ onGraphUpdated }) {
             </div>
             <p className="text-xs text-cyan-300 flex items-center justify-center gap-1.5">
               <Loader2 className="w-3.5 h-3.5 animate-spin" />
-              Extracting structure ({uploadProgress}%)...
+              Uploading & extracting ({uploadProgress}%)...
             </p>
           </div>
         )}
       </div>
+
+      {uploadErrors.length > 0 && (
+        <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-4 text-xs text-amber-200 space-y-1">
+          <div className="font-semibold">Some files could not be processed:</div>
+          {uploadErrors.map((ue, i) => (
+            <div key={i}>
+              <span className="font-mono">{ue.filename}</span>: {ue.error}
+            </div>
+          ))}
+        </div>
+      )}
+
+      {batchQueue.length > 1 && (
+        <div className="flex flex-wrap items-center gap-2 rounded-xl bg-[#111827] border border-slate-800 p-3">
+          <span className="text-xs text-slate-400 mr-1">Uploaded batch ({batchQueue.length}):</span>
+          {batchQueue.map((item) => (
+            <button
+              key={item.document_id}
+              type="button"
+              onClick={() => setPreview(item)}
+              className={`px-3 py-1.5 rounded-lg text-xs font-medium border cursor-pointer ${
+                preview?.document_id === item.document_id
+                  ? 'bg-cyan-500/15 text-cyan-300 border-cyan-500/40'
+                  : 'bg-[#090e1a] text-slate-300 border-slate-800 hover:border-slate-700'
+              }`}
+            >
+              {item.filename}
+            </button>
+          ))}
+        </div>
+      )}
 
       {error && (
         <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 p-4 text-sm text-rose-200">
@@ -178,11 +323,13 @@ export default function IngestionPage({ onGraphUpdated }) {
         <div className="rounded-xl border border-emerald-500/40 bg-emerald-500/10 p-5 space-y-2">
           <div className="flex items-center gap-2 text-emerald-300 font-semibold text-sm">
             <CheckCircle2 className="w-5 h-5" />
-            <span>Committed to Relate Database ({ingestResult.filename})</span>
+            <span>Committed Approved Graph Data to Relate ({ingestResult.filename})</span>
           </div>
           <p className="text-xs text-emerald-200/90">
-            Ingested {ingestResult.ingested_entities} entities, {ingestResult.ingested_relationships}{' '}
-            relationships, and {ingestResult.ingested_maintenance_records} maintenance records.
+            Ingested {ingestResult.ingested_entities} equipment,{' '}
+            {ingestResult.ingested_relationships} relationships,{' '}
+            {ingestResult.ingested_maintenance_records} maintenance records, and{' '}
+            {ingestResult.ingested_safety_notes || 0} safety notes.
             {ingestResult.bookmark ? ` Bookmark: ${ingestResult.bookmark}` : ''}
           </p>
         </div>
@@ -192,10 +339,11 @@ export default function IngestionPage({ onGraphUpdated }) {
         <div className="rounded-xl bg-[#111827] border border-slate-800 p-6 space-y-6">
           <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-800 pb-4">
             <div>
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-2 flex-wrap">
                 <FileUp className="w-4 h-4 text-cyan-400" />
                 <h3 className="text-base font-semibold text-slate-100">{preview.filename}</h3>
                 <StatusBadge status={preview.document_type} />
+                <StatusBadge status={preview.processing_status || 'pending_review'} />
               </div>
               <p className="text-xs text-slate-400 mt-1">
                 Method: <span className="font-mono text-slate-300">{preview.extraction_method}</span> · Size:{' '}
@@ -203,14 +351,33 @@ export default function IngestionPage({ onGraphUpdated }) {
                 {preview.ocr_used ? 'Yes' : 'No'}
               </p>
             </div>
-            <button
-              onClick={handleConfirm}
-              disabled={confirming}
-              className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-cyan-500 hover:bg-cyan-400 disabled:opacity-50 text-slate-950 text-xs font-semibold cursor-pointer"
-            >
-              <ShieldCheck className="w-4 h-4" />
-              <span>{confirming ? 'Committing to Relate...' : 'Confirm & Ingest into Relate'}</span>
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={approveAllVerified}
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-700 bg-slate-900 hover:bg-slate-800 text-xs font-medium text-slate-200 cursor-pointer"
+              >
+                <Check className="w-3.5 h-3.5 text-emerald-400" />
+                Approve All Verified
+              </button>
+              <button
+                type="button"
+                onClick={handleRejectDocument}
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-rose-500/40 bg-rose-500/10 hover:bg-rose-500/20 text-xs font-medium text-rose-300 cursor-pointer"
+              >
+                <Ban className="w-3.5 h-3.5" />
+                Reject Document
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirm}
+                disabled={confirming}
+                className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-cyan-500 hover:bg-cyan-400 disabled:opacity-50 text-slate-950 text-xs font-semibold cursor-pointer"
+              >
+                <ShieldCheck className="w-4 h-4" />
+                <span>{confirming ? 'Committing to Relate...' : 'Commit Approved to Relate'}</span>
+              </button>
+            </div>
           </div>
 
           {preview.warnings?.length > 0 && (
@@ -231,115 +398,363 @@ export default function IngestionPage({ onGraphUpdated }) {
             <h4 className="text-xs font-semibold uppercase tracking-wider text-slate-400 mb-2">
               Extracted Text Preview
             </h4>
-            <pre className="rounded-lg bg-[#090e1a] border border-slate-800 p-3 text-xs font-mono text-slate-300 max-h-44 overflow-y-auto whitespace-pre-wrap">
+            <pre className="rounded-lg bg-[#090e1a] border border-slate-800 p-3 text-xs font-mono text-slate-300 max-h-40 overflow-y-auto whitespace-pre-wrap">
               {preview.extracted_text_preview || '(No text extracted)'}
             </pre>
           </div>
 
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-            <div className="space-y-2">
-              <h4 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
-                Extracted Entities ({preview.entities.length})
-              </h4>
-              <div className="rounded-lg border border-slate-800 bg-[#090e1a] divide-y divide-slate-800 max-h-64 overflow-y-auto">
-                {preview.entities.length === 0 ? (
-                  <p className="p-3 text-xs text-slate-500">No equipment entities detected.</p>
-                ) : (
-                  preview.entities.map((ent, idx) => (
-                    <label
+          {/* Entities Review & Editing */}
+          <div className="space-y-2.5">
+            <h4 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+              Equipment Entities ({preview.entities.length}) — Edit & Approve/Reject
+            </h4>
+            <div className="rounded-lg border border-slate-800 bg-[#090e1a] divide-y divide-slate-800">
+              {preview.entities.length === 0 ? (
+                <p className="p-3 text-xs text-slate-500">No equipment entities detected.</p>
+              ) : (
+                preview.entities.map((ent, idx) => {
+                  const rejected = ent.approval_status === 'rejected' || !ent.include
+                  return (
+                    <div
                       key={`${ent.id}-${idx}`}
-                      className="flex items-center justify-between gap-3 p-3 text-xs hover:bg-slate-800/40 cursor-pointer"
+                      className={`p-3 space-y-2 ${rejected ? 'opacity-50' : ''}`}
                     >
-                      <div className="flex items-center gap-2.5 min-w-0">
+                      <div className="grid grid-cols-1 md:grid-cols-12 gap-2 items-center">
                         <input
-                          type="checkbox"
-                          checked={ent.include}
-                          onChange={() => toggleEntity(idx)}
-                          className="accent-cyan-400"
+                          type="text"
+                          value={ent.id}
+                          onChange={(e) =>
+                            updateCollectionItem('entities', idx, { id: e.target.value.toUpperCase() })
+                          }
+                          className="md:col-span-2 rounded bg-[#111827] border border-slate-700 px-2.5 py-1.5 text-xs font-mono text-cyan-300"
+                          aria-label="Equipment ID"
                         />
-                        <span className="font-mono font-semibold text-cyan-300">{ent.id}</span>
-                        <span className="text-slate-200 truncate">{ent.name}</span>
-                      </div>
-                      <span className="text-[11px] text-slate-400 shrink-0">{ent.equipment_type}</span>
-                    </label>
-                  ))
-                )}
-              </div>
-            </div>
-
-            <div className="space-y-2">
-              <h4 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
-                Extracted Relationships ({preview.relationships.length})
-              </h4>
-              <div className="rounded-lg border border-slate-800 bg-[#090e1a] divide-y divide-slate-800 max-h-64 overflow-y-auto">
-                {preview.relationships.length === 0 ? (
-                  <p className="p-3 text-xs text-slate-500">No relationships detected.</p>
-                ) : (
-                  preview.relationships.map((rel, idx) => (
-                    <label
-                      key={`${rel.source}-${rel.target}-${idx}`}
-                      className="flex items-start justify-between gap-3 p-3 text-xs hover:bg-slate-800/40 cursor-pointer"
-                    >
-                      <div className="flex items-start gap-2.5">
                         <input
-                          type="checkbox"
-                          checked={rel.include}
-                          onChange={() => toggleRelationship(idx)}
-                          className="accent-cyan-400 mt-0.5"
+                          type="text"
+                          value={ent.name}
+                          onChange={(e) =>
+                            updateCollectionItem('entities', idx, { name: e.target.value })
+                          }
+                          className="md:col-span-3 rounded bg-[#111827] border border-slate-700 px-2.5 py-1.5 text-xs text-slate-200"
+                          aria-label="Equipment Name"
                         />
-                        <div>
-                          <div className="font-mono text-slate-200">
-                            {rel.source} <span className="text-cyan-400">-[{rel.type}]-&gt;</span>{' '}
-                            {rel.target}
-                            {rel.line_tag ? ` (${rel.line_tag})` : ''}
-                          </div>
-                          <div className="text-[11px] text-slate-400 mt-0.5">{rel.evidence}</div>
+                        <select
+                          value={ent.equipment_type}
+                          onChange={(e) =>
+                            updateCollectionItem('entities', idx, { equipment_type: e.target.value })
+                          }
+                          className="md:col-span-2 rounded bg-[#111827] border border-slate-700 px-2 py-1.5 text-xs text-slate-200"
+                        >
+                          {EQUIPMENT_TYPES.map((t) => (
+                            <option key={t} value={t}>
+                              {t}
+                            </option>
+                          ))}
+                        </select>
+                        <input
+                          type="text"
+                          value={ent.location || ''}
+                          placeholder="Area / Location"
+                          onChange={(e) =>
+                            updateCollectionItem('entities', idx, { location: e.target.value })
+                          }
+                          className="md:col-span-2 rounded bg-[#111827] border border-slate-700 px-2.5 py-1.5 text-xs text-slate-300"
+                        />
+                        <div className="md:col-span-3 flex items-center justify-end gap-1.5">
+                          <StatusBadge status={ent.confidence || 'verified'} />
+                          <button
+                            type="button"
+                            onClick={() => setApproval('entities', idx, 'approved')}
+                            className={`p-1.5 rounded border text-xs cursor-pointer ${
+                              ent.approval_status === 'approved' || (ent.include && ent.approval_status !== 'rejected')
+                                ? 'bg-emerald-500/20 border-emerald-500/50 text-emerald-300'
+                                : 'border-slate-700 text-slate-400 hover:text-emerald-300'
+                            }`}
+                            title="Approve entity"
+                          >
+                            <Check className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setApproval('entities', idx, 'rejected')}
+                            className={`p-1.5 rounded border text-xs cursor-pointer ${
+                              rejected
+                                ? 'bg-rose-500/20 border-rose-500/50 text-rose-300'
+                                : 'border-slate-700 text-slate-400 hover:text-rose-300'
+                            }`}
+                            title="Reject entity"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
                         </div>
                       </div>
-                      <span
-                        className={`shrink-0 text-[10px] font-medium px-2 py-0.5 rounded border ${
-                          rel.confidence === 'uncertain'
-                            ? 'bg-amber-500/15 text-amber-300 border-amber-500/40'
-                            : 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40'
-                        }`}
-                      >
-                        {rel.confidence}
-                      </span>
-                    </label>
-                  ))
-                )}
-              </div>
+                      {(ent.evidence || ent.page) && (
+                        <div className="text-[11px] text-slate-400 font-mono">
+                          {ent.page ? `p.${ent.page} · ` : ''}
+                          Evidence: {ent.evidence}
+                        </div>
+                      )}
+                    </div>
+                  )
+                })
+              )}
             </div>
           </div>
 
+          {/* Relationships Review & Uncertain Confirmation */}
+          <div className="space-y-2.5">
+            <h4 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+              Extracted Relationships ({preview.relationships.length}) — Confirm Uncertain Links
+            </h4>
+            <div className="rounded-lg border border-slate-800 bg-[#090e1a] divide-y divide-slate-800">
+              {preview.relationships.length === 0 ? (
+                <p className="p-3 text-xs text-slate-500">No relationships detected.</p>
+              ) : (
+                preview.relationships.map((rel, idx) => {
+                  const isUncertainPending =
+                    rel.confidence === 'uncertain' && !rel.verified && rel.approval_status !== 'approved'
+                  const rejected = rel.approval_status === 'rejected' || (!rel.include && !isUncertainPending)
+                  return (
+                    <div
+                      key={`${rel.source}-${rel.target}-${idx}`}
+                      className={`p-3 space-y-2 ${rejected ? 'opacity-50' : ''}`}
+                    >
+                      <div className="grid grid-cols-1 md:grid-cols-12 gap-2 items-center">
+                        <input
+                          type="text"
+                          value={rel.source}
+                          onChange={(e) =>
+                            updateCollectionItem('relationships', idx, { source: e.target.value.toUpperCase() })
+                          }
+                          className="md:col-span-2 rounded bg-[#111827] border border-slate-700 px-2.5 py-1.5 text-xs font-mono text-cyan-300"
+                        />
+                        <select
+                          value={rel.type}
+                          onChange={(e) =>
+                            updateCollectionItem('relationships', idx, { type: e.target.value })
+                          }
+                          className="md:col-span-3 rounded bg-[#111827] border border-slate-700 px-2 py-1.5 text-xs font-mono text-slate-200"
+                        >
+                          {REL_TYPES.map((rt) => (
+                            <option key={rt} value={rt}>
+                              {rt}
+                            </option>
+                          ))}
+                        </select>
+                        <input
+                          type="text"
+                          value={rel.target}
+                          onChange={(e) =>
+                            updateCollectionItem('relationships', idx, { target: e.target.value.toUpperCase() })
+                          }
+                          className="md:col-span-2 rounded bg-[#111827] border border-slate-700 px-2.5 py-1.5 text-xs font-mono text-cyan-300"
+                        />
+                        <input
+                          type="text"
+                          value={rel.line_tag || ''}
+                          placeholder="Line tag"
+                          onChange={(e) =>
+                            updateCollectionItem('relationships', idx, { line_tag: e.target.value.toUpperCase() })
+                          }
+                          className="md:col-span-2 rounded bg-[#111827] border border-slate-700 px-2.5 py-1.5 text-xs font-mono text-slate-300"
+                        />
+                        <div className="md:col-span-3 flex items-center justify-end gap-1.5">
+                          <StatusBadge
+                            status={
+                              rel.verified || rel.approval_status === 'approved'
+                                ? 'verified'
+                                : 'uncertain'
+                            }
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setApproval('relationships', idx, 'approved')}
+                            className={`px-2 py-1 rounded border text-[11px] font-medium cursor-pointer ${
+                              rel.include && (rel.verified || rel.approval_status === 'approved')
+                                ? 'bg-emerald-500/20 border-emerald-500/50 text-emerald-300'
+                                : 'border-amber-500/40 text-amber-300 hover:bg-emerald-500/15'
+                            }`}
+                          >
+                            {isUncertainPending ? 'Confirm' : 'Approve'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setApproval('relationships', idx, 'rejected')}
+                            className={`p-1.5 rounded border text-xs cursor-pointer ${
+                              rejected
+                                ? 'bg-rose-500/20 border-rose-500/50 text-rose-300'
+                                : 'border-slate-700 text-slate-400 hover:text-rose-300'
+                            }`}
+                            title="Reject relationship"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                      <div className="text-[11px] text-slate-400 font-mono">
+                        {rel.page ? `p.${rel.page} · ` : ''}
+                        {rel.evidence}
+                      </div>
+                    </div>
+                  )
+                })
+              )}
+            </div>
+          </div>
+
+          {/* Maintenance Records Review */}
           {preview.maintenance_records.length > 0 && (
-            <div className="space-y-2">
+            <div className="space-y-2.5">
               <h4 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
                 Extracted Maintenance Records ({preview.maintenance_records.length})
               </h4>
               <div className="rounded-lg border border-slate-800 bg-[#090e1a] divide-y divide-slate-800">
-                {preview.maintenance_records.map((mr, idx) => (
-                  <label
-                    key={`${mr.id}-${idx}`}
-                    className="flex items-center justify-between gap-3 p-3 text-xs hover:bg-slate-800/40 cursor-pointer"
-                  >
-                    <div className="flex items-center gap-2.5">
-                      <input
-                        type="checkbox"
-                        checked={mr.include}
-                        onChange={() => toggleMaintenance(idx)}
-                        className="accent-cyan-400"
-                      />
-                      <span className="font-mono font-semibold text-cyan-300">{mr.id}</span>
-                      <span className="font-mono text-slate-300">{mr.equipment_id}</span>
-                      <span className="text-slate-200">{mr.issue}</span>
+                {preview.maintenance_records.map((mr, idx) => {
+                  const rejected = mr.approval_status === 'rejected' || !mr.include
+                  return (
+                    <div key={`${mr.id}-${idx}`} className={`p-3 space-y-2 ${rejected ? 'opacity-50' : ''}`}>
+                      <div className="grid grid-cols-1 md:grid-cols-12 gap-2 items-center">
+                        <input
+                          type="text"
+                          value={mr.equipment_id}
+                          onChange={(e) =>
+                            updateCollectionItem('maintenance_records', idx, {
+                              equipment_id: e.target.value.toUpperCase(),
+                            })
+                          }
+                          className="md:col-span-2 rounded bg-[#111827] border border-slate-700 px-2.5 py-1.5 text-xs font-mono text-cyan-300"
+                        />
+                        <input
+                          type="text"
+                          value={mr.issue}
+                          onChange={(e) =>
+                            updateCollectionItem('maintenance_records', idx, { issue: e.target.value })
+                          }
+                          className="md:col-span-5 rounded bg-[#111827] border border-slate-700 px-2.5 py-1.5 text-xs text-slate-200"
+                        />
+                        <select
+                          value={mr.severity}
+                          onChange={(e) =>
+                            updateCollectionItem('maintenance_records', idx, { severity: e.target.value })
+                          }
+                          className="md:col-span-2 rounded bg-[#111827] border border-slate-700 px-2 py-1.5 text-xs text-slate-200"
+                        >
+                          <option value="High">High</option>
+                          <option value="Medium">Medium</option>
+                          <option value="Low">Low</option>
+                        </select>
+                        <div className="md:col-span-3 flex items-center justify-end gap-1.5">
+                          <SeverityBadge severity={mr.severity} />
+                          <StatusBadge status={mr.status} />
+                          <button
+                            type="button"
+                            onClick={() => setApproval('maintenance_records', idx, 'approved')}
+                            className={`p-1.5 rounded border cursor-pointer ${
+                              !rejected
+                                ? 'bg-emerald-500/20 border-emerald-500/50 text-emerald-300'
+                                : 'border-slate-700 text-slate-400'
+                            }`}
+                          >
+                            <Check className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setApproval('maintenance_records', idx, 'rejected')}
+                            className={`p-1.5 rounded border cursor-pointer ${
+                              rejected
+                                ? 'bg-rose-500/20 border-rose-500/50 text-rose-300'
+                                : 'border-slate-700 text-slate-400'
+                            }`}
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                      <div className="text-[11px] text-slate-400 font-mono">
+                        {mr.id} {mr.page ? `· p.${mr.page} ` : ''}
+                        {mr.evidence ? `· ${mr.evidence}` : ''}
+                      </div>
                     </div>
-                    <div className="flex items-center gap-1.5">
-                      <SeverityBadge severity={mr.severity} />
-                      <StatusBadge status={mr.status} />
+                  )
+                })}
+              </div>
+            </div>
+          )}
+
+          {/* Safety Notes Review */}
+          {(preview.safety_notes || []).length > 0 && (
+            <div className="space-y-2.5">
+              <h4 className="text-xs font-semibold uppercase tracking-wider text-slate-400 flex items-center gap-1.5">
+                <ShieldAlert className="w-3.5 h-3.5 text-amber-400" />
+                Extracted Safety & Hazard Information ({preview.safety_notes.length})
+              </h4>
+              <div className="rounded-lg border border-slate-800 bg-[#090e1a] divide-y divide-slate-800">
+                {preview.safety_notes.map((sn, idx) => {
+                  const rejected = sn.approval_status === 'rejected' || !sn.include
+                  return (
+                    <div key={`${sn.id}-${idx}`} className={`p-3 space-y-2 ${rejected ? 'opacity-50' : ''}`}>
+                      <div className="grid grid-cols-1 md:grid-cols-12 gap-2 items-center">
+                        <input
+                          type="text"
+                          value={sn.equipment_id || ''}
+                          placeholder="Eq Tag"
+                          onChange={(e) =>
+                            updateCollectionItem('safety_notes', idx, {
+                              equipment_id: e.target.value.toUpperCase() || null,
+                            })
+                          }
+                          className="md:col-span-2 rounded bg-[#111827] border border-slate-700 px-2.5 py-1.5 text-xs font-mono text-cyan-300"
+                        />
+                        <input
+                          type="text"
+                          value={sn.requirement}
+                          onChange={(e) =>
+                            updateCollectionItem('safety_notes', idx, { requirement: e.target.value })
+                          }
+                          className="md:col-span-6 rounded bg-[#111827] border border-slate-700 px-2.5 py-1.5 text-xs text-slate-200"
+                        />
+                        <select
+                          value={sn.severity}
+                          onChange={(e) =>
+                            updateCollectionItem('safety_notes', idx, { severity: e.target.value })
+                          }
+                          className="md:col-span-2 rounded bg-[#111827] border border-slate-700 px-2 py-1.5 text-xs text-slate-200"
+                        >
+                          <option value="High">High</option>
+                          <option value="Medium">Medium</option>
+                          <option value="Low">Low</option>
+                        </select>
+                        <div className="md:col-span-2 flex items-center justify-end gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => setApproval('safety_notes', idx, 'approved')}
+                            className={`p-1.5 rounded border cursor-pointer ${
+                              !rejected
+                                ? 'bg-emerald-500/20 border-emerald-500/50 text-emerald-300'
+                                : 'border-slate-700 text-slate-400'
+                            }`}
+                          >
+                            <Check className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setApproval('safety_notes', idx, 'rejected')}
+                            className={`p-1.5 rounded border cursor-pointer ${
+                              rejected
+                                ? 'bg-rose-500/20 border-rose-500/50 text-rose-300'
+                                : 'border-slate-700 text-slate-400'
+                            }`}
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                      <div className="text-[11px] text-slate-400 font-mono">
+                        {sn.hazard_type} {sn.page ? `· p.${sn.page} ` : ''}· Confidence: {sn.confidence}
+                      </div>
                     </div>
-                  </label>
-                ))}
+                  )
+                })}
               </div>
             </div>
           )}
@@ -350,30 +765,55 @@ export default function IngestionPage({ onGraphUpdated }) {
         <div className="px-5 py-4 border-b border-slate-800 flex items-center gap-2">
           <FileText className="w-4 h-4 text-cyan-400" />
           <h3 className="text-sm font-semibold text-slate-100">
-            Ingested Documents in Relate ({documents.length})
+            Workspace Documents in Relate ({documents.length})
           </h3>
         </div>
-        <div className="divide-y divide-slate-800/70">
-          {documents.map((d) => (
-            <div key={d.id} className="px-5 py-3.5 flex flex-wrap items-center justify-between gap-3">
-              <div>
-                <div className="text-sm font-medium text-slate-200">{d.filename}</div>
-                <div className="text-xs text-slate-500 font-mono">{d.source_path}</div>
-              </div>
-              <div className="flex items-center gap-2">
-                {d.mentioned_equipment?.map((tag) => (
-                  <span
-                    key={tag}
-                    className="text-[11px] font-mono px-2 py-0.5 rounded bg-slate-800 text-cyan-300"
+        {documents.length === 0 ? (
+          <div className="p-8 text-center text-xs text-slate-500">
+            No documents uploaded in this workspace yet. Upload P&IDs, datasheets, maintenance reports, CSV, JSON, or Excel files above.
+          </div>
+        ) : (
+          <div className="divide-y divide-slate-800/70">
+            {documents.map((d) => (
+              <div key={d.id} className="px-5 py-3.5 flex flex-wrap items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <div className="text-sm font-medium text-slate-200">{d.filename}</div>
+                  <div className="text-xs text-slate-500 font-mono truncate">
+                    {d.id} · {d.file_size_bytes ? `${(d.file_size_bytes / 1024).toFixed(1)} KB` : 'seeded'}
+                  </div>
+                </div>
+                <div className="flex items-center gap-2 flex-wrap">
+                  {d.mentioned_equipment?.map((tag) => (
+                    <span
+                      key={tag}
+                      className="text-[11px] font-mono px-2 py-0.5 rounded bg-slate-800 text-cyan-300"
+                    >
+                      {tag}
+                    </span>
+                  ))}
+                  <StatusBadge status={d.processing_status || 'ingested'} />
+                  <StatusBadge status={d.document_type} />
+                  <button
+                    type="button"
+                    onClick={() => handleOpenDocument(d.id)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-slate-700 hover:bg-slate-800 text-xs text-slate-300 cursor-pointer"
                   >
-                    {tag}
-                  </span>
-                ))}
-                <StatusBadge status={d.document_type} />
+                    <Eye className="w-3.5 h-3.5" />
+                    <span>Review</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleDeleteDocument(d.id, d.filename)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-rose-500/30 hover:bg-rose-500/15 text-xs text-rose-300 cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>Delete</span>
+                  </button>
+                </div>
               </div>
-            </div>
-          ))}
-        </div>
+            ))}
+          </div>
+        )}
       </div>
     </div>
   )

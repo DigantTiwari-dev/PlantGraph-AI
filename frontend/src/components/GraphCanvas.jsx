@@ -15,6 +15,7 @@ import {
   FileText,
   Filter,
   GitCommitHorizontal,
+  ShieldAlert,
   SlidersHorizontal,
   Wrench,
 } from 'lucide-react'
@@ -26,6 +27,7 @@ const TYPE_ICONS = {
   Valve: SlidersHorizontal,
   Pipeline: GitCommitHorizontal,
   MaintenanceRecord: Wrench,
+  SafetyNote: ShieldAlert,
   Document: FileText,
 }
 
@@ -36,6 +38,7 @@ const TYPE_COLORS = {
   Valve: 'text-teal-400 bg-teal-500/15 border-teal-500/30',
   Pipeline: 'text-slate-300 bg-slate-700/50 border-slate-600',
   MaintenanceRecord: 'text-amber-300 bg-amber-500/15 border-amber-500/30',
+  SafetyNote: 'text-orange-300 bg-orange-500/15 border-orange-500/30',
   Document: 'text-violet-300 bg-violet-500/15 border-violet-500/30',
 }
 
@@ -108,9 +111,10 @@ const nodeTypes = { plantNode: PlantNode }
 function computeLayout(rawNodes, rawEdges) {
   const equipmentNodes = rawNodes.filter((n) => n.node_category === 'Equipment')
   const maintNodes = rawNodes.filter((n) => n.node_category === 'MaintenanceRecord')
+  const safetyNodes = rawNodes.filter((n) => n.node_category === 'SafetyNote')
   const docNodes = rawNodes.filter((n) => n.node_category === 'Document')
   const otherNodes = rawNodes.filter(
-    (n) => !['Equipment', 'MaintenanceRecord', 'Document'].includes(n.node_category)
+    (n) => !['Equipment', 'MaintenanceRecord', 'SafetyNote', 'Document'].includes(n.node_category)
   )
 
   const rankByType = {
@@ -163,6 +167,11 @@ function computeLayout(rawNodes, rawEdges) {
     }
   })
 
+  // Place SafetyNote nodes neatly above/to the side
+  safetyNodes.forEach((s, idx) => {
+    positions[s.id] = { x: idx * 255, y: -165 }
+  })
+
   // Place Document nodes in a neat bottom row
   docNodes.forEach((d, idx) => {
     positions[d.id] = { x: idx * 255, y: 560 }
@@ -199,12 +208,16 @@ export default function GraphCanvas({
       const isEq = n.node_category === 'Equipment'
       const isDoc = n.node_category === 'Document'
       const isMaint = n.node_category === 'MaintenanceRecord'
+      const isSafety = n.node_category === 'SafetyNote'
 
       let displayTitle = n.properties?.name || n.label
       let subtext = n.properties?.location || ''
       if (isMaint) {
         displayTitle = n.properties?.issue || n.label
         subtext = `${n.properties?.equipment_id || ''} · ${n.properties?.status || ''}`
+      } else if (isSafety) {
+        displayTitle = n.properties?.requirement || n.label
+        subtext = `${n.properties?.equipment_id || 'Plant'} · ${n.properties?.severity || ''}`
       } else if (isDoc) {
         displayTitle = n.properties?.filename || n.id
         subtext = n.properties?.document_type || 'document'

@@ -12,7 +12,7 @@ import { fetchEquipmentDetail, fetchGraph } from '../services/api'
 import GraphCanvas from '../components/GraphCanvas'
 import { SeverityBadge, StatusBadge } from '../components/StatusBadge'
 
-const TYPE_FILTERS = ['All', 'Tank', 'Pump', 'Filter', 'Valve', 'MaintenanceRecord', 'Document']
+const TYPE_FILTERS = ['All', 'Tank', 'Pump', 'Filter', 'Valve', 'MaintenanceRecord', 'SafetyNote', 'Document']
 
 export default function GraphExplorerPage({
   highlightedNodeIds = [],
@@ -26,6 +26,7 @@ export default function GraphExplorerPage({
   const [typeFilter, setTypeFilter] = useState('All')
   const [includeDocs, setIncludeDocs] = useState(true)
   const [includeMaint, setIncludeMaint] = useState(true)
+  const [includeSafety, setIncludeSafety] = useState(true)
   const [highlightIssues, setHighlightIssues] = useState(true)
   const [selectedNode, setSelectedNode] = useState(null)
   const [selectedNodeDetail, setSelectedNodeDetail] = useState(null)
@@ -38,6 +39,7 @@ export default function GraphExplorerPage({
       const data = await fetchGraph({
         include_documents: includeDocs,
         include_maintenance: includeMaint,
+        include_safety: includeSafety,
       })
       setGraphData(data)
     } catch (err) {
@@ -49,7 +51,7 @@ export default function GraphExplorerPage({
 
   useEffect(() => {
     loadGraph()
-  }, [includeDocs, includeMaint])
+  }, [includeDocs, includeMaint, includeSafety])
 
   const handleSelectNode = async (node) => {
     setSelectedEdge(null)
@@ -162,6 +164,15 @@ export default function GraphExplorerPage({
               className="accent-cyan-400"
             />
             Maintenance
+          </label>
+          <label className="flex items-center gap-1.5 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={includeSafety}
+              onChange={(e) => setIncludeSafety(e.target.checked)}
+              className="accent-orange-400"
+            />
+            Safety
           </label>
           <label className="flex items-center gap-1.5 cursor-pointer">
             <input

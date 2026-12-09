@@ -1,11 +1,78 @@
 import axios from 'axios'
 
 const baseURL = import.meta.env.VITE_API_BASE_URL || ''
+const TOKEN_KEY = 'plantgraph_access_token'
+
+export function getStoredToken() {
+  return localStorage.getItem(TOKEN_KEY)
+}
+
+export function setStoredToken(token) {
+  if (token) {
+    localStorage.setItem(TOKEN_KEY, token)
+  } else {
+    localStorage.removeItem(TOKEN_KEY)
+  }
+}
+
+let unauthorizedHandler = null
+export function setUnauthorizedHandler(handler) {
+  unauthorizedHandler = handler
+}
 
 const api = axios.create({
   baseURL,
   timeout: 30000,
 })
+
+api.interceptors.request.use((config) => {
+  const token = getStoredToken()
+  if (token) {
+    config.headers.Authorization = `Bearer ${token}`
+  }
+  return config
+})
+
+api.interceptors.response.use(
+  (response) => response,
+  (error) => {
+    const reqUrl = error.config?.url || ''
+    if (
+      error.response?.status === 401 &&
+      !reqUrl.includes('/api/auth/login') &&
+      !reqUrl.includes('/api/auth/register')
+    ) {
+      setStoredToken(null)
+      unauthorizedHandler?.()
+    }
+    return Promise.reject(error)
+  }
+)
+
+export async function registerUser(payload) {
+  const { data } = await api.post('/api/auth/register', payload)
+  setStoredToken(data.access_token)
+  return data
+}
+
+export async function loginUser(payload) {
+  const { data } = await api.post('/api/auth/login', payload)
+  setStoredToken(data.access_token)
+  return data
+}
+
+export async function logoutUser() {
+  try {
+    await api.post('/api/auth/logout')
+  } finally {
+    setStoredToken(null)
+  }
+}
+
+export async function fetchMe() {
+  const { data } = await api.get('/api/auth/me')
+  return data
+}
 
 export async function fetchHealth() {
   const { data } = await api.get('/api/health')
@@ -14,6 +81,11 @@ export async function fetchHealth() {
 
 export async function fetchDashboardStats() {
   const { data } = await api.get('/api/dashboard/stats')
+  return data
+}
+
+export async function seedDemoDataset() {
+  const { data } = await api.post('/api/workspace/seed-demo')
   return data
 }
 
@@ -33,9 +105,10 @@ export async function fetchGraph(options = {}) {
     include_documents = true,
     include_maintenance = true,
     include_pipelines = false,
+    include_safety = true,
   } = options
   const { data } = await api.get('/api/graph', {
-    params: { include_documents, include_maintenance, include_pipelines },
+    params: { include_documents, include_maintenance, include_pipelines, include_safety },
   })
   return data
 }
@@ -49,6 +122,18 @@ export async function fetchGraphPath(source, target) {
 
 export async function queryAgent(question) {
   const { data } = await api.post('/api/agent/query', { question })
+  return data
+}
+
+export async function uploadDocuments(files, onUploadProgress) {
+  const formData = new FormData()
+  for (const file of files) {
+    formData.append('files', file)
+  }
+  const { data } = await api.post('/api/documents/upload', formData, {
+    headers: { 'Content-Type': 'multipart/form-data' },
+    onUploadProgress,
+  })
   return data
 }
 
@@ -69,6 +154,21 @@ export async function confirmIngestion(payload) {
 
 export async function fetchDocuments() {
   const { data } = await api.get('/api/documents')
+  return data
+}
+
+export async function fetchDocumentDetail(documentId) {
+  const { data } = await api.get(`/api/documents/${encodeURIComponent(documentId)}`)
+  return data
+}
+
+export async function deleteDocument(documentId) {
+  const { data } = await api.delete(`/api/documents/${encodeURIComponent(documentId)}`)
+  return data
+}
+
+export async function rejectDocument(documentId) {
+  const { data } = await api.post(`/api/documents/${encodeURIComponent(documentId)}/reject`)
   return data
 }
 

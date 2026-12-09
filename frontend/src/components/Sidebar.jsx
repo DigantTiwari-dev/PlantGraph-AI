@@ -5,6 +5,7 @@ import {
   Database,
   FileUp,
   LayoutDashboard,
+  LogOut,
   Network,
   Wrench,
 } from 'lucide-react'
@@ -17,7 +18,7 @@ const NAV_ITEMS = [
   { id: 'maintenance', label: 'Maintenance', icon: Wrench },
 ]
 
-export default function Sidebar({ activePage, onNavigate, health }) {
+export default function Sidebar({ activePage, onNavigate, health, user, onLogout }) {
   const isConnected = health?.status === 'connected'
 
   return (
@@ -57,7 +58,27 @@ export default function Sidebar({ activePage, onNavigate, health }) {
         })}
       </nav>
 
-      <div className="p-4 border-t border-slate-800/90">
+      <div className="p-4 border-t border-slate-800/90 space-y-3">
+        {user && (
+          <div className="rounded-lg bg-[#090e1a] border border-slate-800 p-3 space-y-2">
+            <div className="min-w-0">
+              <div className="text-xs font-semibold text-slate-200 truncate">{user.full_name}</div>
+              <div className="text-[11px] text-slate-400 truncate">{user.email}</div>
+              <div className="mt-1 inline-block text-[10px] font-mono px-1.5 py-0.5 rounded bg-cyan-500/10 border border-cyan-500/30 text-cyan-300 truncate max-w-full">
+                {user.workspace_name}
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={onLogout}
+              className="w-full flex items-center justify-center gap-1.5 py-1.5 rounded-md border border-slate-700 hover:bg-slate-800 text-xs text-slate-300 cursor-pointer"
+            >
+              <LogOut className="w-3.5 h-3.5" />
+              <span>Logout</span>
+            </button>
+          </div>
+        )}
+
         <div className="rounded-lg bg-[#090e1a] border border-slate-800 p-3 space-y-2">
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-2 text-xs font-medium text-slate-300">

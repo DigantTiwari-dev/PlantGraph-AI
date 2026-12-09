@@ -15,6 +15,7 @@ from app.agent.tools import (
     maintenance_lookup,
     relate_graph_query,
     relationship_traversal,
+    safety_lookup,
 )
 from app.config import settings
 from app.database.graph_store import find_shortest_path, get_full_graph
@@ -45,6 +46,7 @@ EQUIPMENT_TYPE_KEYWORDS = {
 
 class AgentState(TypedDict, total=False):
     question: str
+    workspace_id: Optional[str]
     intent: str
     mentioned_tags: List[str]
     target_type: Optional[str]
@@ -127,6 +129,8 @@ def _understand_intent(state: AgentState) -> AgentState:
 
     if any(w in q_lower for w in ("path", "route", "between")) and len(mentioned_tags) >= 2:
         intent = "path_between"
+    elif any(w in q_lower for w in ("safety", "hazard", "ppe", "lockout", "loto", "relief", "isolation", "warning", "max pressure")):
+        intent = "safety_search"
     elif any(w in q_lower for w in ("document", "documents", "mention", "datasheet", "report", "source")):
         intent = "document_search"
     elif mentioned_tags and any(w in q_lower for w in ("connected", "feeds", "discharges", "upstream", "downstream", "attached", "linked")):
@@ -164,6 +168,7 @@ def _understand_intent(state: AgentState) -> AgentState:
 
 def _run_deterministic_investigation(state: AgentState, client: RelateClient) -> Dict[str, Any]:
     intent = state["intent"]
+    ws_id = state.get("workspace_id")
     tags = state.get("mentioned_tags") or []
     target_type = state.get("target_type")
     status_filter = state.get("status_filter")
@@ -184,15 +189,15 @@ def _run_deterministic_investigation(state: AgentState, client: RelateClient) ->
 
     if intent == "path_between" and len(tags) >= 2:
         src_id, dst_id = tags[0], tags[1]
-        src_res = equipment_lookup(src_id, client)
-        dst_res = equipment_lookup(dst_id, client)
+        src_res = equipment_lookup(src_id, client, workspace_id=ws_id)
+        dst_res = equipment_lookup(dst_id, client, workspace_id=ws_id)
         add_step(
             "Resolve Endpoint Equipment",
             "equipment_lookup",
             f"Looked up {src_id} ({len(src_res['results'])} match) and {dst_id} ({len(dst_res['results'])} match) in Relate.",
             src_res["cypher"],
         )
-        path_res = find_shortest_path(src_id, dst_id, client)
+        path_res = find_shortest_path(src_id, dst_id, client, workspace_id=ws_id)
         add_step(
             "Shortest Path Traversal",
             "relate_graph_query",
@@ -216,7 +221,7 @@ def _run_deterministic_investigation(state: AgentState, client: RelateClient) ->
                         "source_document": "relationships.csv",
                     }
                 )
-            maint_res = maintenance_lookup(equipment_ids=path_res["node_ids"], client=client)
+            maint_res = maintenance_lookup(equipment_ids=path_res["node_ids"], client=client, workspace_id=ws_id)
             add_step(
                 "Path Maintenance Lookup",
                 "maintenance_lookup",
@@ -229,9 +234,48 @@ def _run_deterministic_investigation(state: AgentState, client: RelateClient) ->
             tid for tid, res in ((src_id, src_res), (dst_id, dst_res)) if not res["results"]
         ]
 
+    elif intent == "safety_search":
+        saf_res = safety_lookup(
+            equipment_ids=tags or None,
+            severity=severity_filter,
+            client=client,
+            workspace_id=ws_id,
+        )
+        add_step(
+            "Safety & Hazard Lookup",
+            "safety_lookup",
+            f"Queried Relate SafetyNote nodes; matched {len(saf_res['results'])} safety requirement(s).",
+            saf_res["cypher"],
+        )
+        findings["safety"] = saf_res["results"]
+        for sn in saf_res["results"]:
+            node_ids.add(sn["safety_id"])
+            if sn.get("equipment_id"):
+                node_ids.add(sn["equipment_id"])
+                edge_ids.add(f"{sn['equipment_id']}->HAS_SAFETY_NOTE->{sn['safety_id']}")
+            evidence.append(
+                {
+                    "type": "safety",
+                    "id": sn["safety_id"],
+                    "title": f"{sn['safety_id']} — {sn.get('equipment_id') or 'Plant'} ({sn['hazard_type']} / {sn['severity']})",
+                    "detail": sn["requirement"],
+                    "source_document": sn.get("source_document"),
+                    "page": sn.get("page"),
+                }
+            )
+        if not saf_res["results"]:
+            doc_res = document_retrieval(query="safety", client=client, workspace_id=ws_id)
+            add_step(
+                "Document Safety Search",
+                "document_retrieval",
+                f"Searched workspace documents for safety references ({len(doc_res['results'])} match(es)).",
+                doc_res["cypher"],
+            )
+            findings["documents"] = doc_res["results"]
+
     elif intent == "connected_equipment_analysis" and tags:
         anchor_id = tags[0]
-        anchor_res = equipment_lookup(anchor_id, client)
+        anchor_res = equipment_lookup(anchor_id, client, workspace_id=ws_id)
         add_step(
             "Equipment Lookup",
             "equipment_lookup",
@@ -242,7 +286,9 @@ def _run_deterministic_investigation(state: AgentState, client: RelateClient) ->
 
         if anchor_res["results"]:
             node_ids.add(anchor_id)
-            trav_res = relationship_traversal(anchor_id, max_hops=2, target_type=target_type, client=client)
+            trav_res = relationship_traversal(
+                anchor_id, max_hops=2, target_type=target_type, client=client, workspace_id=ws_id
+            )
             connected = trav_res["results"]
             add_step(
                 "Relate Graph Traversal",
@@ -268,9 +314,8 @@ def _run_deterministic_investigation(state: AgentState, client: RelateClient) ->
                         }
                     )
 
-            # Lookup maintenance for connected equipment
             if connected_ids:
-                maint_res = maintenance_lookup(equipment_ids=connected_ids, client=client)
+                maint_res = maintenance_lookup(equipment_ids=connected_ids, client=client, workspace_id=ws_id)
                 add_step(
                     "Connected Equipment Maintenance Lookup",
                     "maintenance_lookup",
@@ -294,9 +339,8 @@ def _run_deterministic_investigation(state: AgentState, client: RelateClient) ->
             else:
                 findings["connected_maintenance"] = []
 
-            # Also check other equipment of the same target_type (e.g., P-201) to clearly contrast non-connected pumps
             if target_type:
-                other_maint_res = maintenance_lookup(status="Open", client=client)
+                other_maint_res = maintenance_lookup(status="Open", client=client, workspace_id=ws_id)
                 unconnected_same_type = [
                     m
                     for m in other_maint_res["results"]
@@ -323,19 +367,16 @@ def _run_deterministic_investigation(state: AgentState, client: RelateClient) ->
                             }
                         )
 
-            # Document evidence for anchor and connected items
             all_doc_targets = [anchor_id] + connected_ids
-            doc_rows = relate_graph_query(
-                """
+            ws_doc_cond = "AND e.workspace_id = $workspace_id AND d.workspace_id = $workspace_id" if ws_id else ""
+            doc_query = f"""
                 MATCH (e:Equipment)-[:DOCUMENTED_IN]->(d:Document)
-                WHERE e.id IN $ids
+                WHERE e.id IN $ids {ws_doc_cond}
                 RETURN DISTINCT d.id AS document_id, d.filename AS filename,
                        d.document_type AS document_type, collect(DISTINCT e.id) AS eq_ids
                 ORDER BY d.filename
-                """,
-                {"ids": all_doc_targets},
-                client,
-            )
+                """
+            doc_rows = relate_graph_query(doc_query, {"ids": all_doc_targets}, client, workspace_id=ws_id)
             add_step(
                 "Source Document Verification",
                 "document_retrieval",
@@ -357,21 +398,21 @@ def _run_deterministic_investigation(state: AgentState, client: RelateClient) ->
     elif intent == "document_search":
         target_tag = tags[0] if tags else None
         if target_tag:
-            eq_res = equipment_lookup(target_tag, client)
+            eq_res = equipment_lookup(target_tag, client, workspace_id=ws_id)
             add_step(
                 "Equipment Lookup",
                 "equipment_lookup",
                 f"Checked equipment '{target_tag}' in Relate ({len(eq_res['results'])} match).",
                 eq_res["cypher"],
             )
-            doc_res = document_retrieval(equipment_id=target_tag, client=client)
+            doc_res = document_retrieval(equipment_id=target_tag, client=client, workspace_id=ws_id)
             add_step(
                 "Document Retrieval",
                 "document_retrieval",
                 f"Retrieved {len(doc_res['results'])} document(s) linked via DOCUMENTED_IN to {target_tag}.",
                 doc_res["cypher"],
             )
-            text_res = document_retrieval(query=target_tag, client=client)
+            text_res = document_retrieval(query=target_tag, client=client, workspace_id=ws_id)
             add_step(
                 "Document Text Search",
                 "document_retrieval",
@@ -398,7 +439,7 @@ def _run_deterministic_investigation(state: AgentState, client: RelateClient) ->
             findings["documents"] = docs
             findings["target_tag"] = target_tag
         else:
-            doc_res = document_retrieval(query=question, client=client)
+            doc_res = document_retrieval(query=question, client=client, workspace_id=ws_id)
             add_step(
                 "Document Retrieval",
                 "document_retrieval",
@@ -413,6 +454,7 @@ def _run_deterministic_investigation(state: AgentState, client: RelateClient) ->
             status=status_filter,
             severity=severity_filter,
             client=client,
+            workspace_id=ws_id,
         )
         add_step(
             "Maintenance Record Query",
@@ -439,13 +481,13 @@ def _run_deterministic_investigation(state: AgentState, client: RelateClient) ->
             eq_ids = sorted({m["equipment_id"] for m in maint_res["results"]})
             trav_all: List[Dict[str, Any]] = []
             for eid in eq_ids:
-                tr = relationship_traversal(eid, max_hops=1, client=client)
+                tr = relationship_traversal(eid, max_hops=1, client=client, workspace_id=ws_id)
                 trav_all.extend(tr["results"])
             findings["connections"] = trav_all
 
     elif intent == "equipment_detail" and tags:
         tag = tags[0]
-        eq_res = equipment_lookup(tag, client)
+        eq_res = equipment_lookup(tag, client, workspace_id=ws_id)
         add_step(
             "Equipment Lookup",
             "equipment_lookup",
@@ -455,7 +497,7 @@ def _run_deterministic_investigation(state: AgentState, client: RelateClient) ->
         findings["equipment"] = eq_res["results"]
         if eq_res["results"]:
             node_ids.add(tag)
-            trav = relationship_traversal(tag, max_hops=1, client=client)
+            trav = relationship_traversal(tag, max_hops=1, client=client, workspace_id=ws_id)
             add_step(
                 "Neighbor Traversal",
                 "relationship_traversal",
@@ -468,7 +510,7 @@ def _run_deterministic_investigation(state: AgentState, client: RelateClient) ->
                 for rel in row.get("path_rels") or []:
                     if rel.get("edge_key"):
                         edge_ids.add(rel["edge_key"])
-            maint = maintenance_lookup(equipment_ids=[tag], client=client)
+            maint = maintenance_lookup(equipment_ids=[tag], client=client, workspace_id=ws_id)
             add_step(
                 "Maintenance Lookup",
                 "maintenance_lookup",
@@ -489,7 +531,22 @@ def _run_deterministic_investigation(state: AgentState, client: RelateClient) ->
                         "page": m.get("page"),
                     }
                 )
-            docs = document_retrieval(equipment_id=tag, client=client)
+            saf = safety_lookup(equipment_ids=[tag], client=client, workspace_id=ws_id)
+            findings["safety"] = saf["results"]
+            for sn in saf["results"]:
+                node_ids.add(sn["safety_id"])
+                edge_ids.add(f"{tag}->HAS_SAFETY_NOTE->{sn['safety_id']}")
+                evidence.append(
+                    {
+                        "type": "safety",
+                        "id": sn["safety_id"],
+                        "title": f"{sn['safety_id']} ({sn['hazard_type']} / {sn['severity']})",
+                        "detail": sn["requirement"],
+                        "source_document": sn.get("source_document"),
+                        "page": sn.get("page"),
+                    }
+                )
+            docs = document_retrieval(equipment_id=tag, client=client, workspace_id=ws_id)
             add_step(
                 "Document Retrieval",
                 "document_retrieval",
@@ -510,18 +567,15 @@ def _run_deterministic_investigation(state: AgentState, client: RelateClient) ->
 
     else:
         search_term = target_type or question
-        eq_res = equipment_lookup(search_term, client)
+        eq_res = equipment_lookup(search_term, client, workspace_id=ws_id)
         if not eq_res["results"]:
-            # Fallback to listing all equipment in Relate
-            all_eq = relate_graph_query(
-                "MATCH (e:Equipment) RETURN e.id AS id, e.name AS name, e.equipment_type AS equipment_type, e.location AS location, e.status AS status ORDER BY e.id",
-                {},
-                client,
-            )
+            ws_inv_clause = "{workspace_id: $workspace_id}" if ws_id else ""
+            inv_query = f"MATCH (e:Equipment {ws_inv_clause}) RETURN e.id AS id, e.name AS name, e.equipment_type AS equipment_type, e.location AS location, e.status AS status ORDER BY e.id"
+            all_eq = relate_graph_query(inv_query, {}, client, workspace_id=ws_id)
             add_step(
                 "Graph Inventory Query",
                 "relate_graph_query",
-                f"Queried Relate for '{search_term}' (0 exact matches); retrieved {len(all_eq['results'])} plant equipment items.",
+                f"Queried Relate for '{search_term}' (0 exact matches); retrieved {len(all_eq['results'])} workspace equipment items.",
                 all_eq["cypher"],
             )
             findings["equipment"] = all_eq["results"]
@@ -537,7 +591,7 @@ def _run_deterministic_investigation(state: AgentState, client: RelateClient) ->
             findings["exact_match_found"] = True
             eq_ids = [r["id"] for r in eq_res["results"]]
             node_ids.update(eq_ids)
-            maint = maintenance_lookup(equipment_ids=eq_ids, client=client)
+            maint = maintenance_lookup(equipment_ids=eq_ids, client=client, workspace_id=ws_id)
             add_step(
                 "Maintenance Lookup",
                 "maintenance_lookup",
@@ -632,6 +686,22 @@ def _compose_deterministic_answer(state: AgentState) -> str:
         )
         return f"Path found in Relate between **{tags[0]}** and **{tags[1]}**:\n\n{step_text}"
 
+    if intent == "safety_search":
+        saf_list = findings.get("safety") or []
+        if not saf_list:
+            return (
+                "No verified safety notes or hazard requirements were found in your Relate workspace "
+                "matching that query."
+            )
+        lines = [f"Found **{len(saf_list)}** verified safety requirement(s) in your Relate workspace:"]
+        for sn in saf_list:
+            lines.append(
+                f"- **{sn['safety_id']}** ({sn.get('equipment_id') or 'Plant'} — "
+                f"**{sn['hazard_type']}** | **{sn['severity']}** severity): {sn['requirement']} "
+                f"(Source: `{sn.get('source_document')}`" + (f", page {sn['page']}" if sn.get("page") else "") + ")."
+            )
+        return "\n".join(lines)
+
     if intent == "maintenance_search":
         records = findings.get("maintenance") or []
         if not records:
@@ -673,6 +743,7 @@ def _compose_deterministic_answer(state: AgentState) -> str:
         eq = eq_list[0]
         connected = findings.get("connected") or []
         maint = findings.get("maintenance") or []
+        saf = findings.get("safety") or []
         docs = findings.get("documents") or []
         lines = [
             f"**{eq['id']} — {eq['name']}** ({eq['equipment_type']}, Area: {eq['location'] or 'N/A'}, Status: {eq['status']})."
@@ -685,6 +756,10 @@ def _compose_deterministic_answer(state: AgentState) -> str:
                 lines.append(f"- {m['record_id']}: [{m['status']} / {m['severity']}] {m['issue']}")
         else:
             lines.append("Maintenance records: None recorded.")
+        if saf:
+            lines.append("Safety requirements:")
+            for s in saf:
+                lines.append(f"- {s['safety_id']} [{s['severity']}]: {s['requirement']}")
         if docs:
             lines.append("Supporting documents: " + ", ".join(d["filename"] for d in docs))
         return "\n".join(lines)
@@ -708,6 +783,7 @@ def _run_llm_agent_investigation(state: AgentState, client: RelateClient) -> Opt
     if llm is None:
         return None
 
+    ws_id = state.get("workspace_id")
     collected_steps: List[Dict[str, Any]] = list(state.get("steps") or [])
     collected_cyphers: List[str] = []
     node_ids: Set[str] = set()
@@ -717,7 +793,7 @@ def _run_llm_agent_investigation(state: AgentState, client: RelateClient) -> Opt
     @tool
     def lc_equipment_lookup(query: str) -> str:
         """Find plant equipment by ID, name, or type in the Relate graph database."""
-        res = equipment_lookup(query, client)
+        res = equipment_lookup(query, client, workspace_id=ws_id)
         collected_cyphers.append(res["cypher"])
         collected_steps.append({
             "step": "Equipment Lookup",
@@ -732,7 +808,7 @@ def _run_llm_agent_investigation(state: AgentState, client: RelateClient) -> Opt
     @tool
     def lc_relationship_traversal(equipment_id: str, max_hops: int = 2, target_type: Optional[str] = None) -> str:
         """Traverse connected equipment from equipment_id up to max_hops in Relate."""
-        res = relationship_traversal(equipment_id, max_hops=max_hops, target_type=target_type, client=client)
+        res = relationship_traversal(equipment_id, max_hops=max_hops, target_type=target_type, client=client, workspace_id=ws_id)
         collected_cyphers.append(res["cypher"])
         collected_steps.append({
             "step": "Relationship Traversal",
@@ -762,7 +838,7 @@ def _run_llm_agent_investigation(state: AgentState, client: RelateClient) -> Opt
         severity: Optional[str] = None,
     ) -> str:
         """Look up maintenance records for equipment IDs, status, or severity in Relate."""
-        res = maintenance_lookup(equipment_ids=equipment_ids, status=status, severity=severity, client=client)
+        res = maintenance_lookup(equipment_ids=equipment_ids, status=status, severity=severity, client=client, workspace_id=ws_id)
         collected_cyphers.append(res["cypher"])
         collected_steps.append({
             "step": "Maintenance Lookup",
@@ -785,9 +861,39 @@ def _run_llm_agent_investigation(state: AgentState, client: RelateClient) -> Opt
         return json.dumps(res["results"])
 
     @tool
+    def lc_safety_lookup(
+        equipment_ids: Optional[List[str]] = None,
+        severity: Optional[str] = None,
+        query: Optional[str] = None,
+    ) -> str:
+        """Look up safety requirements and hazards in Relate."""
+        res = safety_lookup(equipment_ids=equipment_ids, severity=severity, query=query, client=client, workspace_id=ws_id)
+        collected_cyphers.append(res["cypher"])
+        collected_steps.append({
+            "step": "Safety Lookup",
+            "tool": "safety_lookup",
+            "summary": f"Queried safety notes ({len(res['results'])} record(s)).",
+            "cypher": res["cypher"],
+        })
+        for sn in res["results"]:
+            node_ids.add(sn["safety_id"])
+            if sn.get("equipment_id"):
+                node_ids.add(sn["equipment_id"])
+                edge_ids.add(f"{sn['equipment_id']}->HAS_SAFETY_NOTE->{sn['safety_id']}")
+            evidence.append({
+                "type": "safety",
+                "id": sn["safety_id"],
+                "title": f"{sn['safety_id']} ({sn['hazard_type']} / {sn['severity']})",
+                "detail": sn["requirement"],
+                "source_document": sn.get("source_document"),
+                "page": sn.get("page"),
+            })
+        return json.dumps(res["results"])
+
+    @tool
     def lc_document_retrieval(query: Optional[str] = None, equipment_id: Optional[str] = None) -> str:
         """Retrieve source documents from Relate by equipment_id or text query."""
-        res = document_retrieval(query=query, equipment_id=equipment_id, client=client)
+        res = document_retrieval(query=query, equipment_id=equipment_id, client=client, workspace_id=ws_id)
         collected_cyphers.append(res["cypher"])
         collected_steps.append({
             "step": "Document Retrieval",
@@ -807,8 +913,8 @@ def _run_llm_agent_investigation(state: AgentState, client: RelateClient) -> Opt
 
     @tool
     def lc_relate_graph_query(cypher: str) -> str:
-        """Run a read-only Cypher query against Relate."""
-        res = relate_graph_query(cypher, {}, client)
+        """Run a read-only Cypher query against Relate (must filter by $workspace_id)."""
+        res = relate_graph_query(cypher, {}, client, workspace_id=ws_id)
         collected_cyphers.append(res["cypher"])
         collected_steps.append({
             "step": "Relate Cypher Query",
@@ -822,6 +928,7 @@ def _run_llm_agent_investigation(state: AgentState, client: RelateClient) -> Opt
         lc_equipment_lookup,
         lc_relationship_traversal,
         lc_maintenance_lookup,
+        lc_safety_lookup,
         lc_document_retrieval,
         lc_relate_graph_query,
     ]
@@ -926,10 +1033,20 @@ def build_plantgraph_agent(client: RelateClient = relate_client):
     return workflow.compile()
 
 
-def run_agent_query(question: str, client: RelateClient = relate_client) -> AgentQueryResponse:
+def run_agent_query(
+    question: str,
+    client: RelateClient = relate_client,
+    workspace_id: Optional[str] = None,
+) -> AgentQueryResponse:
     app = build_plantgraph_agent(client)
-    result = app.invoke({"question": question})
-    graph_context = get_full_graph(client, include_documents=False, include_maintenance=True)
+    result = app.invoke({"question": question, "workspace_id": workspace_id})
+    graph_context = get_full_graph(
+        client,
+        include_documents=False,
+        include_maintenance=True,
+        include_safety=True,
+        workspace_id=workspace_id,
+    )
 
     return AgentQueryResponse(
         question=question,

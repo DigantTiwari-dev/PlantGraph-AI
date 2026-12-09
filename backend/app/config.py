@@ -18,6 +18,9 @@ class Settings(BaseSettings):
     api_host: str = "0.0.0.0"
     api_port: int = 8000
     cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
+    jwt_secret_key: str = "plantgraph-dev-secret-change-in-production-32bytes"
+    jwt_algorithm: str = "HS256"
+    jwt_expire_minutes: int = 1440
 
     llm_provider: str = ""
     openai_api_key: str = ""

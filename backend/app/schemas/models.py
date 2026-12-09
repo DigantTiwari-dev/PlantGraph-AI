@@ -4,6 +4,34 @@ from typing import Any, Dict, List, Optional
 from pydantic import BaseModel, Field
 
 
+class UserRegisterRequest(BaseModel):
+    email: str = Field(..., min_length=3, max_length=254)
+    password: str = Field(..., min_length=6, max_length=128)
+    full_name: str = Field(..., min_length=1, max_length=120)
+    workspace_name: Optional[str] = Field(default=None, max_length=120)
+
+
+class UserLoginRequest(BaseModel):
+    email: str = Field(..., min_length=3, max_length=254)
+    password: str = Field(..., min_length=1, max_length=128)
+
+
+class UserProfile(BaseModel):
+    id: str
+    email: str
+    full_name: str
+    workspace_id: str
+    workspace_name: str
+    created_at: Optional[str] = None
+
+
+class TokenResponse(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+    expires_in: int
+    user: UserProfile
+
+
 class EquipmentSummary(BaseModel):
     id: str
     name: str
@@ -52,6 +80,12 @@ class DocumentItem(BaseModel):
     extracted_text: str = ""
     ingested_at: Optional[str] = None
     mentioned_equipment: List[str] = Field(default_factory=list)
+    workspace_id: str = "default"
+    processing_status: str = "ingested"
+    file_size_bytes: int = 0
+    extraction_method: str = ""
+    warnings: List[str] = Field(default_factory=list)
+    draft_preview: Optional["IngestionPreviewResponse"] = None
 
 
 class GraphNodeDTO(BaseModel):
@@ -133,7 +167,11 @@ class ExtractedEntityDraft(BaseModel):
     status: str = "Operational"
     location: str = ""
     specifications: Dict[str, Any] = Field(default_factory=dict)
+    source_document: Optional[str] = None
+    page: Optional[int] = None
+    evidence: str = ""
     confidence: str = "verified"
+    approval_status: str = "pending"  # pending | approved | rejected
     include: bool = True
 
 
@@ -142,9 +180,12 @@ class ExtractedRelationshipDraft(BaseModel):
     target: str
     type: str
     line_tag: Optional[str] = None
+    source_document: Optional[str] = None
+    page: Optional[int] = None
     evidence: str = ""
     confidence: str = "verified"  # "verified" or "uncertain"
     verified: bool = True
+    approval_status: str = "pending"
     include: bool = True
 
 
@@ -156,9 +197,40 @@ class ExtractedMaintenanceDraft(BaseModel):
     status: str = "Open"
     reported_date: str = ""
     recommended_action: str = ""
+    source_document: Optional[str] = None
     page: Optional[int] = None
+    evidence: str = ""
     confidence: str = "verified"
+    approval_status: str = "pending"
     include: bool = True
+
+
+class ExtractedSafetyDraft(BaseModel):
+    id: str
+    equipment_id: Optional[str] = None
+    title: str
+    hazard_type: str = "General Safety"
+    severity: str = "Medium"
+    requirement: str
+    source_document: Optional[str] = None
+    page: Optional[int] = None
+    evidence: str = ""
+    confidence: str = "verified"
+    approval_status: str = "pending"
+    include: bool = True
+
+
+class SafetyNoteItem(BaseModel):
+    id: str
+    equipment_id: Optional[str] = None
+    title: str
+    hazard_type: str = "General Safety"
+    severity: str = "Medium"
+    requirement: str
+    source_document: Optional[str] = None
+    page: Optional[int] = None
+    evidence: str = ""
+    workspace_id: str = "PLANT-01"
 
 
 class IngestionPreviewResponse(BaseModel):
@@ -169,12 +241,20 @@ class IngestionPreviewResponse(BaseModel):
     file_size_bytes: int
     extraction_method: str
     ocr_used: bool = False
+    processing_status: str = "pending_review"
+    workspace_id: str = "default"
     warnings: List[str] = Field(default_factory=list)
     extracted_text_preview: str
     extracted_text: str
     entities: List[ExtractedEntityDraft]
     relationships: List[ExtractedRelationshipDraft]
     maintenance_records: List[ExtractedMaintenanceDraft]
+    safety_notes: List[ExtractedSafetyDraft] = Field(default_factory=list)
+
+
+class MultiUploadResponse(BaseModel):
+    documents: List[IngestionPreviewResponse]
+    errors: List[Dict[str, str]] = Field(default_factory=list)
 
 
 class IngestionConfirmRequest(BaseModel):
@@ -188,6 +268,7 @@ class IngestionConfirmRequest(BaseModel):
     entities: List[ExtractedEntityDraft] = Field(default_factory=list)
     relationships: List[ExtractedRelationshipDraft] = Field(default_factory=list)
     maintenance_records: List[ExtractedMaintenanceDraft] = Field(default_factory=list)
+    safety_notes: List[ExtractedSafetyDraft] = Field(default_factory=list)
 
 
 class IngestionConfirmResponse(BaseModel):
@@ -199,3 +280,4 @@ class IngestionConfirmResponse(BaseModel):
     ingested_entities: int
     ingested_relationships: int
     ingested_maintenance_records: int
+    ingested_safety_notes: int = 0

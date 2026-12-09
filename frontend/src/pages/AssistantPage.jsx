@@ -8,6 +8,7 @@ import {
   GitBranch,
   Network,
   Send,
+  ShieldAlert,
   Sparkles,
   Wrench,
 } from 'lucide-react'
@@ -20,10 +21,12 @@ const EXAMPLE_QUESTIONS = [
   'Show the path between Tank T-101 and Filter F-101.',
   'Find equipment associated with open high-severity maintenance records.',
   'Which documents mention Pump P-101?',
+  'What safety requirements or hazards apply in this plant?',
 ]
 
 function EvidenceIcon({ type }) {
   if (type === 'maintenance') return <Wrench className="w-3.5 h-3.5 text-amber-400" />
+  if (type === 'safety') return <ShieldAlert className="w-3.5 h-3.5 text-orange-400" />
   if (type === 'document') return <FileText className="w-3.5 h-3.5 text-violet-400" />
   return <GitBranch className="w-3.5 h-3.5 text-cyan-400" />
 }

@@ -43,28 +43,28 @@ def inspect_database(db_path: Path | None = None) -> None:
     eq_rows = client.execute_read(
         """
         MATCH (e:Equipment)
-        RETURN e.id AS id, e.name AS name, e.equipment_type AS type,
-               e.location AS location, e.status AS status
-        ORDER BY e.id
+        RETURN coalesce(e.workspace_id, 'default') AS ws, e.id AS id, e.name AS name,
+               e.equipment_type AS type, e.location AS location, e.status AS status
+        ORDER BY ws, e.id
         """
     )
     print(f"\nEquipment ({len(eq_rows)}):")
     for row in eq_rows:
-        print(f"  - {row['id']} | {row['type']} | {row['name']} | {row['location']} | {row['status']}")
+        print(f"  - [{row['ws']}] {row['id']} | {row['type']} | {row['name']} | {row['location']} | {row['status']}")
 
     # 3. List maintenance records
     mr_rows = client.execute_read(
         """
         MATCH (m:MaintenanceRecord)
-        RETURN m.id AS id, m.equipment_id AS eq, m.severity AS severity,
-               m.status AS status, m.reported_date AS date, m.issue AS issue
-        ORDER BY m.id
+        RETURN coalesce(m.workspace_id, 'default') AS ws, m.id AS id, m.equipment_id AS eq,
+               m.severity AS severity, m.status AS status, m.reported_date AS date, m.issue AS issue
+        ORDER BY ws, m.id
         """
     )
     print(f"\nMaintenance Records ({len(mr_rows)}):")
     for row in mr_rows:
         print(
-            f"  - {row['id']} | {row['eq']} | {row['severity']} | {row['status']} | "
+            f"  - [{row['ws']}] {row['id']} | {row['eq']} | {row['severity']} | {row['status']} | "
             f"{row['date']} | {row['issue']}"
         )
 

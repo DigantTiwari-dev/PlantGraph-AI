@@ -20,7 +20,7 @@ from app.database.graph_store import (
     upsert_equipment_statements,
     upsert_maintenance_statements,
     upsert_plant_statement,
-    upsert_relationship_statements,
+    upsert_relationship_statements, 
 )
 from app.database.relate_client import RelateClient
 
@@ -213,7 +213,11 @@ def load_and_validate_sample_data(sample_dir: Path) -> Dict[str, Any]:
     }
 
 
-def seed_database(db_path: Path | None = None, sample_dir: Path | None = None) -> Dict[str, Any]:
+def seed_database(
+    db_path: Path | None = None,
+    sample_dir: Path | None = None,
+    workspace_id: str = "PLANT-01",
+) -> Dict[str, Any]:
     target_db = db_path or settings.db_file
     source_dir = sample_dir or settings.sample_data_path
 
@@ -226,6 +230,7 @@ def seed_database(db_path: Path | None = None, sample_dir: Path | None = None) -
             data["plant_id"],
             data["plant_name"],
             "Synthetic industrial water treatment and chemical dosing plant",
+            workspace_id=workspace_id,
         )
     ]
 
@@ -241,6 +246,7 @@ def seed_database(db_path: Path | None = None, sample_dir: Path | None = None) -
                 location=eq["location"],
                 specifications=eq["specifications"],
                 source_document=eq["source_document"],
+                workspace_id=workspace_id,
             )
         )
 
@@ -256,6 +262,7 @@ def seed_database(db_path: Path | None = None, sample_dir: Path | None = None) -
                 confidence="verified",
                 verified=True,
                 plant_id=data["plant_id"],
+                workspace_id=workspace_id,
             )
         )
 
@@ -271,6 +278,7 @@ def seed_database(db_path: Path | None = None, sample_dir: Path | None = None) -
                 recommended_action=mr["recommended_action"],
                 source_document=mr["source_document"],
                 page=mr["page"],
+                workspace_id=workspace_id,
             )
         )
 
@@ -283,6 +291,8 @@ def seed_database(db_path: Path | None = None, sample_dir: Path | None = None) -
                 extracted_text=doc["extracted_text"],
                 source_path=doc["source_path"],
                 mentioned_equipment_ids=doc["mentioned_equipment_ids"],
+                workspace_id=workspace_id,
+                processing_status="ingested",
             )
         )
 

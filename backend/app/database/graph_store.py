@@ -12,8 +12,10 @@ from app.schemas.models import (
     GraphEdgeDTO,
     GraphNodeDTO,
     GraphPayload,
+    IngestionPreviewResponse,
     MaintenanceRecordItem,
     RelationshipEdgeItem,
+    SafetyNoteItem,
 )
 
 logger = logging.getLogger(__name__)
@@ -36,9 +38,14 @@ ALLOWED_REL_TYPES = {
     "HAS_EQUIPMENT",
     "DOCUMENTED_IN",
     "HAS_MAINTENANCE_RECORD",
+    "HAS_SAFETY_NOTE",
     "REPORTED_IN",
     "HAS_PIPELINE",
 }
+
+
+def make_ws_key(workspace_id: str, entity_id: str) -> str:
+    return f"{workspace_id}::{entity_id}"
 
 
 def sanitize_equipment_label(equipment_type: str) -> str:
@@ -71,13 +78,26 @@ def _parse_specs(raw_specs: Any) -> Dict[str, Any]:
     return {}
 
 
-def upsert_plant_statement(plant_id: str, plant_name: str, description: str = "") -> Tuple[str, Dict[str, Any]]:
+def upsert_plant_statement(
+    plant_id: str,
+    plant_name: str,
+    description: str = "",
+    workspace_id: str = "PLANT-01",
+) -> Tuple[str, Dict[str, Any]]:
     query = """
-    MERGE (p:Plant {id: $id})
-    SET p.name = $name,
+    MERGE (p:Plant {ws_key: $ws_key})
+    SET p.id = $id,
+        p.workspace_id = $workspace_id,
+        p.name = $name,
         p.description = $description
     """
-    return query, {"id": plant_id, "name": plant_name, "description": description}
+    return query, {
+        "ws_key": make_ws_key(workspace_id, plant_id),
+        "id": plant_id,
+        "workspace_id": workspace_id,
+        "name": plant_name,
+        "description": description,
+    }
 
 
 def upsert_equipment_statements(
@@ -91,14 +111,18 @@ def upsert_equipment_statements(
     location: str = "",
     specifications: Optional[Dict[str, Any]] = None,
     source_document: Optional[str] = None,
+    workspace_id: str = "PLANT-01",
 ) -> List[Tuple[str, Dict[str, Any]]]:
     label = sanitize_equipment_label(equipment_type)
     label_clause = f":Equipment:{label}" if label != "Equipment" else ":Equipment"
     specs_json = json.dumps(specifications or {}, ensure_ascii=False)
+    ws_key = make_ws_key(workspace_id, eq_id)
 
     upsert_eq = f"""
-    MERGE (e:Equipment {{id: $id}})
+    MERGE (e:Equipment {{ws_key: $ws_key}})
     SET e{label_clause},
+        e.id = $id,
+        e.workspace_id = $workspace_id,
         e.name = $name,
         e.equipment_type = $equipment_type,
         e.description = $description,
@@ -108,7 +132,9 @@ def upsert_equipment_statements(
         e.source_document = $source_document
     """
     params = {
+        "ws_key": ws_key,
         "id": eq_id,
+        "workspace_id": workspace_id,
         "name": name,
         "equipment_type": equipment_type or label,
         "description": description or f"{name} ({equipment_type})",
@@ -118,10 +144,14 @@ def upsert_equipment_statements(
         "source_document": source_document or "",
     }
     link_plant = """
-    MATCH (p:Plant {id: $plant_id}), (e:Equipment {id: $eq_id})
+    MATCH (p:Plant {id: $plant_id, workspace_id: $workspace_id}),
+          (e:Equipment {id: $eq_id, workspace_id: $workspace_id})
     MERGE (p)-[:HAS_EQUIPMENT]->(e)
     """
-    return [(upsert_eq, params), (link_plant, {"plant_id": plant_id, "eq_id": eq_id})]
+    return [
+        (upsert_eq, params),
+        (link_plant, {"plant_id": plant_id, "eq_id": eq_id, "workspace_id": workspace_id}),
+    ]
 
 
 def upsert_relationship_statements(
@@ -135,15 +165,20 @@ def upsert_relationship_statements(
     confidence: str = "verified",
     verified: bool = True,
     plant_id: str = "PLANT-01",
+    workspace_id: str = "PLANT-01",
 ) -> List[Tuple[str, Dict[str, Any]]]:
     safe_rel = sanitize_rel_type(rel_type)
     edge_key = f"{source_id}->{safe_rel}->{target_id}->{line_tag or ''}"
+    ws_edge_key = f"{workspace_id}::{edge_key}"
     stmts: List[Tuple[str, Dict[str, Any]]] = []
 
     rel_query = f"""
-    MATCH (src:Equipment {{id: $source_id}}), (dst:Equipment {{id: $target_id}})
-    MERGE (src)-[r:{safe_rel} {{edge_key: $edge_key}}]->(dst)
-    SET r.line_tag = $line_tag,
+    MATCH (src:Equipment {{id: $source_id, workspace_id: $workspace_id}}),
+          (dst:Equipment {{id: $target_id, workspace_id: $workspace_id}})
+    MERGE (src)-[r:{safe_rel} {{ws_edge_key: $ws_edge_key}}]->(dst)
+    SET r.edge_key = $edge_key,
+        r.workspace_id = $workspace_id,
+        r.line_tag = $line_tag,
         r.evidence = $evidence,
         r.source_document = $source_document,
         r.confidence = $confidence,
@@ -155,6 +190,8 @@ def upsert_relationship_statements(
             {
                 "source_id": source_id,
                 "target_id": target_id,
+                "workspace_id": workspace_id,
+                "ws_edge_key": ws_edge_key,
                 "edge_key": edge_key,
                 "line_tag": line_tag or "",
                 "evidence": evidence or "",
@@ -167,8 +204,10 @@ def upsert_relationship_statements(
 
     if line_tag:
         pipeline_query = """
-        MERGE (pl:Pipeline {id: $line_id})
-        SET pl.name = $name,
+        MERGE (pl:Pipeline {ws_key: $ws_key})
+        SET pl.id = $line_id,
+            pl.workspace_id = $workspace_id,
+            pl.name = $name,
             pl.equipment_type = 'Pipeline',
             pl.status = 'Operational',
             pl.source_id = $source_id,
@@ -176,14 +215,16 @@ def upsert_relationship_statements(
             pl.description = $description,
             pl.source_document = $source_document
         WITH pl
-        MATCH (p:Plant {id: $plant_id})
+        MATCH (p:Plant {id: $plant_id, workspace_id: $workspace_id})
         MERGE (p)-[:HAS_PIPELINE]->(pl)
         """
         stmts.append(
             (
                 pipeline_query,
                 {
+                    "ws_key": make_ws_key(workspace_id, line_tag),
                     "line_id": line_tag,
+                    "workspace_id": workspace_id,
                     "name": f"Process Line {line_tag}",
                     "source_id": source_id,
                     "target_id": target_id,
@@ -208,14 +249,18 @@ def upsert_maintenance_statements(
     recommended_action: str = "",
     source_document: str = "",
     page: Optional[int] = None,
+    workspace_id: str = "PLANT-01",
 ) -> List[Tuple[str, Dict[str, Any]]]:
     description = issue
     if recommended_action:
         description = f"{issue}. Recommended action: {recommended_action}"
 
+    ws_key = make_ws_key(workspace_id, record_id)
     upsert_mr = """
-    MERGE (m:MaintenanceRecord {id: $id})
-    SET m.equipment_id = $equipment_id,
+    MERGE (m:MaintenanceRecord {ws_key: $ws_key})
+    SET m.id = $id,
+        m.workspace_id = $workspace_id,
+        m.equipment_id = $equipment_id,
         m.issue = $issue,
         m.severity = $severity,
         m.status = $status,
@@ -226,14 +271,17 @@ def upsert_maintenance_statements(
         m.page = $page
     """
     link_eq = """
-    MATCH (e:Equipment {id: $equipment_id}), (m:MaintenanceRecord {id: $record_id})
+    MATCH (e:Equipment {id: $equipment_id, workspace_id: $workspace_id}),
+          (m:MaintenanceRecord {id: $record_id, workspace_id: $workspace_id})
     MERGE (e)-[:HAS_MAINTENANCE_RECORD]->(m)
     """
     return [
         (
             upsert_mr,
             {
+                "ws_key": ws_key,
                 "id": record_id,
+                "workspace_id": workspace_id,
                 "equipment_id": equipment_id,
                 "issue": issue,
                 "severity": severity,
@@ -245,8 +293,78 @@ def upsert_maintenance_statements(
                 "page": int(page) if page is not None else 0,
             },
         ),
-        (link_eq, {"equipment_id": equipment_id, "record_id": record_id}),
+        (link_eq, {"equipment_id": equipment_id, "record_id": record_id, "workspace_id": workspace_id}),
     ]
+
+
+def upsert_safety_statements(
+    *,
+    safety_id: str,
+    equipment_id: Optional[str],
+    title: str,
+    hazard_type: str,
+    severity: str,
+    requirement: str,
+    source_document: str = "",
+    page: Optional[int] = None,
+    evidence: str = "",
+    doc_id: Optional[str] = None,
+    workspace_id: str = "PLANT-01",
+) -> List[Tuple[str, Dict[str, Any]]]:
+    ws_key = make_ws_key(workspace_id, safety_id)
+    stmts: List[Tuple[str, Dict[str, Any]]] = [
+        (
+            """
+            MERGE (s:SafetyNote {ws_key: $ws_key})
+            SET s.id = $id,
+                s.workspace_id = $workspace_id,
+                s.equipment_id = $equipment_id,
+                s.title = $title,
+                s.hazard_type = $hazard_type,
+                s.severity = $severity,
+                s.requirement = $requirement,
+                s.source_document = $source_document,
+                s.page = $page,
+                s.evidence = $evidence
+            """,
+            {
+                "ws_key": ws_key,
+                "id": safety_id,
+                "workspace_id": workspace_id,
+                "equipment_id": equipment_id or "",
+                "title": title,
+                "hazard_type": hazard_type,
+                "severity": severity,
+                "requirement": requirement,
+                "source_document": source_document,
+                "page": int(page) if page is not None else 0,
+                "evidence": evidence,
+            },
+        )
+    ]
+    if equipment_id:
+        stmts.append(
+            (
+                """
+                MATCH (e:Equipment {id: $equipment_id, workspace_id: $workspace_id}),
+                      (s:SafetyNote {ws_key: $ws_key})
+                MERGE (e)-[:HAS_SAFETY_NOTE]->(s)
+                """,
+                {"equipment_id": equipment_id, "workspace_id": workspace_id, "ws_key": ws_key},
+            )
+        )
+    if doc_id:
+        stmts.append(
+            (
+                """
+                MATCH (s:SafetyNote {ws_key: $ws_key}),
+                      (d:Document {id: $doc_id, workspace_id: $workspace_id})
+                MERGE (s)-[:REPORTED_IN]->(d)
+                """,
+                {"ws_key": ws_key, "doc_id": doc_id, "workspace_id": workspace_id},
+            )
+        )
+    return stmts
 
 
 def upsert_document_statements(
@@ -258,25 +376,51 @@ def upsert_document_statements(
     source_path: str,
     mentioned_equipment_ids: Optional[List[str]] = None,
     ingested_at: Optional[str] = None,
+    workspace_id: str = "PLANT-01",
+    processing_status: str = "ingested",
+    file_size_bytes: int = 0,
+    extraction_method: str = "",
+    warnings: Optional[List[str]] = None,
+    draft_json: Optional[str] = None,
 ) -> List[Tuple[str, Dict[str, Any]]]:
     timestamp = ingested_at or datetime.now(timezone.utc).isoformat()
+    ws_key = make_ws_key(workspace_id, doc_id)
     stmts: List[Tuple[str, Dict[str, Any]]] = [
         (
             """
-            MERGE (d:Document {id: $id})
-            SET d.filename = $filename,
+            MERGE (d:Document {ws_key: $ws_key})
+            SET d.id = $id,
+                d.filename = $filename,
                 d.document_type = $document_type,
                 d.extracted_text = $extracted_text,
                 d.source_path = $source_path,
-                d.ingested_at = $ingested_at
+                d.ingested_at = $ingested_at,
+                d.workspace_id = $workspace_id,
+                d.processing_status = $processing_status,
+                d.file_size_bytes = $file_size_bytes,
+                d.extraction_method = $extraction_method,
+                d.warnings_json = $warnings_json,
+                d.draft_json = CASE WHEN $draft_json <> '' THEN $draft_json ELSE coalesce(d.draft_json, '') END
+            WITH d
+            OPTIONAL MATCH (w:Workspace {id: $workspace_id})
+            FOREACH (_ IN CASE WHEN w IS NOT NULL THEN [1] ELSE [] END |
+                MERGE (w)-[:HAS_DOCUMENT]->(d)
+            )
             """,
             {
+                "ws_key": ws_key,
                 "id": doc_id,
                 "filename": filename,
                 "document_type": document_type,
                 "extracted_text": extracted_text,
                 "source_path": source_path,
                 "ingested_at": timestamp,
+                "workspace_id": workspace_id,
+                "processing_status": processing_status,
+                "file_size_bytes": int(file_size_bytes),
+                "extraction_method": extraction_method,
+                "warnings_json": json.dumps(warnings or [], ensure_ascii=False),
+                "draft_json": draft_json or "",
             },
         )
     ]
@@ -285,32 +429,89 @@ def upsert_document_statements(
         stmts.append(
             (
                 """
-                MATCH (e:Equipment {id: $eq_id}), (d:Document {id: $doc_id})
+                MATCH (e:Equipment {id: $eq_id, workspace_id: $workspace_id}),
+                      (d:Document {ws_key: $ws_key})
                 MERGE (e)-[:DOCUMENTED_IN]->(d)
                 """,
-                {"eq_id": eq_id, "doc_id": doc_id},
+                {"eq_id": eq_id, "workspace_id": workspace_id, "ws_key": ws_key},
             )
         )
 
     stmts.append(
         (
             """
-            MATCH (m:MaintenanceRecord {source_document: $filename}), (d:Document {id: $doc_id})
+            MATCH (m:MaintenanceRecord {source_document: $filename, workspace_id: $workspace_id}),
+                  (d:Document {ws_key: $ws_key})
             MERGE (m)-[:REPORTED_IN]->(d)
             """,
-            {"filename": filename, "doc_id": doc_id},
+            {"filename": filename, "workspace_id": workspace_id, "ws_key": ws_key},
         )
     )
     stmts.append(
         (
             """
-            MATCH (e:Equipment {source_document: $filename}), (d:Document {id: $doc_id})
+            MATCH (e:Equipment {source_document: $filename, workspace_id: $workspace_id}),
+                  (d:Document {ws_key: $ws_key})
             MERGE (e)-[:DOCUMENTED_IN]->(d)
             """,
-            {"filename": filename, "doc_id": doc_id},
+            {"filename": filename, "workspace_id": workspace_id, "ws_key": ws_key},
         )
     )
     return stmts
+
+
+def save_document_draft(
+    preview: IngestionPreviewResponse,
+    workspace_id: str,
+    user_id: str,
+    client: RelateClient = relate_client,
+) -> None:
+    timestamp = datetime.now(timezone.utc).isoformat()
+    draft_json = preview.model_dump_json()
+    ws_key = make_ws_key(workspace_id, preview.document_id)
+    client.execute_write_batch(
+        [
+            (
+                """
+                MERGE (d:Document {ws_key: $ws_key})
+                SET d.id = $id,
+                    d.filename = $filename,
+                    d.document_type = $document_type,
+                    d.extracted_text = $extracted_text,
+                    d.source_path = $source_path,
+                    d.ingested_at = $ingested_at,
+                    d.workspace_id = $workspace_id,
+                    d.owner_user_id = $user_id,
+                    d.processing_status = $processing_status,
+                    d.file_size_bytes = $file_size_bytes,
+                    d.extraction_method = $extraction_method,
+                    d.warnings_json = $warnings_json,
+                    d.draft_json = $draft_json
+                WITH d
+                OPTIONAL MATCH (w:Workspace {id: $workspace_id})
+                FOREACH (_ IN CASE WHEN w IS NOT NULL THEN [1] ELSE [] END |
+                    MERGE (w)-[:HAS_DOCUMENT]->(d)
+                )
+                """,
+                {
+                    "ws_key": ws_key,
+                    "id": preview.document_id,
+                    "filename": preview.filename,
+                    "document_type": preview.document_type,
+                    "extracted_text": preview.extracted_text,
+                    "source_path": preview.source_path,
+                    "ingested_at": timestamp,
+                    "workspace_id": workspace_id,
+                    "user_id": user_id,
+                    "processing_status": preview.processing_status,
+                    "file_size_bytes": preview.file_size_bytes,
+                    "extraction_method": preview.extraction_method,
+                    "warnings_json": json.dumps(preview.warnings or [], ensure_ascii=False),
+                    "draft_json": draft_json,
+                },
+            )
+        ]
+    )
 
 
 def _severity_rank(severity: Optional[str]) -> int:
@@ -318,24 +519,31 @@ def _severity_rank(severity: Optional[str]) -> int:
     return mapping.get((severity or "").capitalize(), 0)
 
 
-def list_equipment(client: RelateClient = relate_client, equipment_type: Optional[str] = None) -> List[EquipmentSummary]:
+def list_equipment(
+    client: RelateClient = relate_client,
+    equipment_type: Optional[str] = None,
+    workspace_id: Optional[str] = None,
+) -> List[EquipmentSummary]:
+    if not client.db_path.exists():
+        return []
+    clauses: List[str] = []
+    params: Dict[str, Any] = {}
+    if workspace_id:
+        clauses.append("e.workspace_id = $workspace_id")
+        params["workspace_id"] = workspace_id
     if equipment_type:
-        query = """
-        MATCH (e:Equipment)
-        WHERE toLower(e.equipment_type) = toLower($eq_type)
-        OPTIONAL MATCH (e)-[:HAS_MAINTENANCE_RECORD]->(m:MaintenanceRecord)
-        RETURN e, collect(m) AS records
-        ORDER BY e.id
-        """
-        rows = client.execute_read(query, {"eq_type": equipment_type})
-    else:
-        query = """
-        MATCH (e:Equipment)
-        OPTIONAL MATCH (e)-[:HAS_MAINTENANCE_RECORD]->(m:MaintenanceRecord)
-        RETURN e, collect(m) AS records
-        ORDER BY e.id
-        """
-        rows = client.execute_read(query)
+        clauses.append("toLower(e.equipment_type) = toLower($eq_type)")
+        params["eq_type"] = equipment_type
+
+    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    query = f"""
+    MATCH (e:Equipment)
+    {where_sql}
+    OPTIONAL MATCH (e)-[:HAS_MAINTENANCE_RECORD]->(m:MaintenanceRecord)
+    RETURN e, collect(m) AS records
+    ORDER BY e.id
+    """
+    rows = client.execute_read(query, params)
 
     items: List[EquipmentSummary] = []
     for row in rows:
@@ -362,16 +570,33 @@ def list_equipment(client: RelateClient = relate_client, equipment_type: Optiona
     return items
 
 
-def get_equipment_detail(equipment_id: str, client: RelateClient = relate_client) -> Optional[Dict[str, Any]]:
-    rows = client.execute_read(
+def get_equipment_detail(
+    equipment_id: str,
+    client: RelateClient = relate_client,
+    workspace_id: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    if not client.db_path.exists():
+        return None
+    if workspace_id:
+        query = """
+        MATCH (e:Equipment {id: $id, workspace_id: $workspace_id})
+        OPTIONAL MATCH (e)-[:HAS_MAINTENANCE_RECORD]->(m:MaintenanceRecord)
+        OPTIONAL MATCH (e)-[:DOCUMENTED_IN]->(d:Document)
+        OPTIONAL MATCH (e)-[:HAS_SAFETY_NOTE]->(s:SafetyNote)
+        RETURN e, collect(DISTINCT m) AS maintenance, collect(DISTINCT d) AS documents, collect(DISTINCT s) AS safety
         """
+        params = {"id": equipment_id, "workspace_id": workspace_id}
+    else:
+        query = """
         MATCH (e:Equipment {id: $id})
         OPTIONAL MATCH (e)-[:HAS_MAINTENANCE_RECORD]->(m:MaintenanceRecord)
         OPTIONAL MATCH (e)-[:DOCUMENTED_IN]->(d:Document)
-        RETURN e, collect(DISTINCT m) AS maintenance, collect(DISTINCT d) AS documents
-        """,
-        {"id": equipment_id},
-    )
+        OPTIONAL MATCH (e)-[:HAS_SAFETY_NOTE]->(s:SafetyNote)
+        RETURN e, collect(DISTINCT m) AS maintenance, collect(DISTINCT d) AS documents, collect(DISTINCT s) AS safety
+        """
+        params = {"id": equipment_id}
+
+    rows = client.execute_read(query, params)
     if not rows:
         return None
 
@@ -396,16 +621,25 @@ def get_equipment_detail(equipment_id: str, client: RelateClient = relate_client
         if isinstance(m, dict) and m.get("properties")
     ]
     doc_list = [
-        DocumentItem(
-            id=d["properties"].get("id", ""),
-            filename=d["properties"].get("filename", ""),
-            document_type=d["properties"].get("document_type", ""),
-            source_path=d["properties"].get("source_path", ""),
-            extracted_text=d["properties"].get("extracted_text", ""),
-            ingested_at=d["properties"].get("ingested_at"),
-        )
+        _doc_from_row(d["properties"], [])
         for d in (row.get("documents") or [])
         if isinstance(d, dict) and d.get("properties")
+    ]
+    safety_list = [
+        SafetyNoteItem(
+            id=s["properties"].get("id", ""),
+            equipment_id=s["properties"].get("equipment_id") or None,
+            title=s["properties"].get("title", "Safety Note"),
+            hazard_type=s["properties"].get("hazard_type", "General Safety"),
+            severity=s["properties"].get("severity", "Medium"),
+            requirement=s["properties"].get("requirement", ""),
+            source_document=s["properties"].get("source_document") or None,
+            page=s["properties"].get("page") or None,
+            evidence=s["properties"].get("evidence", ""),
+            workspace_id=s["properties"].get("workspace_id", "PLANT-01"),
+        )
+        for s in (row.get("safety") or [])
+        if isinstance(s, dict) and s.get("properties")
     ]
 
     open_records = [m for m in maintenance_list if m.status.lower() == "open"]
@@ -429,6 +663,7 @@ def get_equipment_detail(equipment_id: str, client: RelateClient = relate_client
         "equipment": equipment,
         "maintenance_records": maintenance_list,
         "documents": doc_list,
+        "safety_notes": safety_list,
     }
 
 
@@ -436,14 +671,22 @@ def get_equipment_connections(
     equipment_id: str,
     depth: int = 2,
     client: RelateClient = relate_client,
+    workspace_id: Optional[str] = None,
 ) -> Dict[str, Any]:
+    if not client.db_path.exists():
+        return {"found": False, "nodes": [], "edges": []}
     safe_depth = max(1, min(depth, 5))
+    ws_match = "{id: $id, workspace_id: $workspace_id}" if workspace_id else "{id: $id}"
     query = f"""
-    MATCH (start:Equipment {{id: $id}})
+    MATCH (start:Equipment {ws_match})
     OPTIONAL MATCH p = (start)-[r:FEEDS|DISCHARGES_TO|CONNECTED_TO*1..{safe_depth}]-(other:Equipment)
+    WHERE other.workspace_id = start.workspace_id
     RETURN start, other, relationships(p) AS rels
     """
-    rows = client.execute_read(query, {"id": equipment_id})
+    params: Dict[str, Any] = {"id": equipment_id}
+    if workspace_id:
+        params["workspace_id"] = workspace_id
+    rows = client.execute_read(query, params)
     if not rows:
         return {"found": False, "nodes": [], "edges": []}
 
@@ -464,7 +707,6 @@ def get_equipment_connections(
                 continue
             rprops = rel.get("properties") or {}
             edge_key = rprops.get("edge_key") or f"{rel.get('start_node_element_id')}->{rel.get('end_node_element_id')}:{rel.get('type')}"
-            # Resolve source/target ids via edge_key or separate query
             if "->" in str(edge_key):
                 parts = str(edge_key).split("->")
                 if len(parts) >= 3:
@@ -494,14 +736,26 @@ def list_maintenance_records(
     status: Optional[str] = None,
     severity: Optional[str] = None,
     equipment_id: Optional[str] = None,
+    workspace_id: Optional[str] = None,
 ) -> List[MaintenanceRecordItem]:
-    query = """
-    MATCH (m:MaintenanceRecord)
-    OPTIONAL MATCH (e:Equipment {id: m.equipment_id})
-    RETURN m, e
-    ORDER BY m.reported_date DESC, m.id ASC
-    """
-    rows = client.execute_read(query)
+    if not client.db_path.exists():
+        return []
+    if workspace_id:
+        query = """
+        MATCH (m:MaintenanceRecord {workspace_id: $workspace_id})
+        OPTIONAL MATCH (e:Equipment {id: m.equipment_id, workspace_id: $workspace_id})
+        RETURN m, e
+        ORDER BY m.reported_date DESC, m.id ASC
+        """
+        rows = client.execute_read(query, {"workspace_id": workspace_id})
+    else:
+        query = """
+        MATCH (m:MaintenanceRecord)
+        OPTIONAL MATCH (e:Equipment {id: m.equipment_id})
+        RETURN m, e
+        ORDER BY m.reported_date DESC, m.id ASC
+        """
+        rows = client.execute_read(query)
     items: List[MaintenanceRecordItem] = []
     for row in rows:
         m = row["m"]["properties"]
@@ -531,15 +785,31 @@ def list_maintenance_records(
     return items
 
 
-def get_maintenance_record(record_id: str, client: RelateClient = relate_client) -> Optional[MaintenanceRecordItem]:
-    rows = client.execute_read(
-        """
-        MATCH (m:MaintenanceRecord {id: $id})
-        OPTIONAL MATCH (e:Equipment {id: m.equipment_id})
-        RETURN m, e
-        """,
-        {"id": record_id},
-    )
+def get_maintenance_record(
+    record_id: str,
+    client: RelateClient = relate_client,
+    workspace_id: Optional[str] = None,
+) -> Optional[MaintenanceRecordItem]:
+    if not client.db_path.exists():
+        return None
+    if workspace_id:
+        rows = client.execute_read(
+            """
+            MATCH (m:MaintenanceRecord {id: $id, workspace_id: $workspace_id})
+            OPTIONAL MATCH (e:Equipment {id: m.equipment_id, workspace_id: $workspace_id})
+            RETURN m, e
+            """,
+            {"id": record_id, "workspace_id": workspace_id},
+        )
+    else:
+        rows = client.execute_read(
+            """
+            MATCH (m:MaintenanceRecord {id: $id})
+            OPTIONAL MATCH (e:Equipment {id: m.equipment_id})
+            RETURN m, e
+            """,
+            {"id": record_id},
+        )
     if not rows:
         return None
     m = rows[0]["m"]["properties"]
@@ -560,48 +830,66 @@ def get_maintenance_record(record_id: str, client: RelateClient = relate_client)
     )
 
 
-def list_documents(client: RelateClient = relate_client) -> List[DocumentItem]:
+def list_safety_notes(
+    client: RelateClient = relate_client,
+    workspace_id: Optional[str] = None,
+    equipment_id: Optional[str] = None,
+) -> List[SafetyNoteItem]:
+    if not client.db_path.exists():
+        return []
+    clauses: List[str] = []
+    params: Dict[str, Any] = {}
+    if workspace_id:
+        clauses.append("s.workspace_id = $workspace_id")
+        params["workspace_id"] = workspace_id
+    if equipment_id:
+        clauses.append("toLower(s.equipment_id) = toLower($eq_id)")
+        params["eq_id"] = equipment_id
+    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
     rows = client.execute_read(
-        """
-        MATCH (d:Document)
-        OPTIONAL MATCH (e:Equipment)-[:DOCUMENTED_IN]->(d)
-        RETURN d, collect(DISTINCT e.id) AS eq_ids
-        ORDER BY d.ingested_at DESC, d.filename ASC
-        """
+        f"""
+        MATCH (s:SafetyNote)
+        {where_sql}
+        RETURN s
+        ORDER BY s.id
+        """,
+        params,
     )
-    docs: List[DocumentItem] = []
+    items: List[SafetyNoteItem] = []
     for row in rows:
-        props = row["d"]["properties"]
-        eq_ids = sorted([x for x in (row.get("eq_ids") or []) if x])
-        docs.append(
-            DocumentItem(
-                id=props.get("id", ""),
-                filename=props.get("filename", ""),
-                document_type=props.get("document_type", "text"),
-                source_path=props.get("source_path", ""),
-                extracted_text=props.get("extracted_text", ""),
-                ingested_at=props.get("ingested_at"),
-                mentioned_equipment=eq_ids,
+        sp = row["s"]["properties"]
+        items.append(
+            SafetyNoteItem(
+                id=sp.get("id", ""),
+                equipment_id=sp.get("equipment_id") or None,
+                title=sp.get("title", "Safety Note"),
+                hazard_type=sp.get("hazard_type", "General Safety"),
+                severity=sp.get("severity", "Medium"),
+                requirement=sp.get("requirement", ""),
+                source_document=sp.get("source_document") or None,
+                page=sp.get("page") or None,
+                evidence=sp.get("evidence", ""),
+                workspace_id=sp.get("workspace_id", "PLANT-01"),
             )
         )
-    return docs
+    return items
 
 
-def get_document(document_id: str, client: RelateClient = relate_client) -> Optional[DocumentItem]:
-    rows = client.execute_read(
-        """
-        MATCH (d:Document)
-        WHERE d.id = $id OR d.filename = $id
-        OPTIONAL MATCH (e:Equipment)-[:DOCUMENTED_IN]->(d)
-        RETURN d, collect(DISTINCT e.id) AS eq_ids
-        LIMIT 1
-        """,
-        {"id": document_id},
-    )
-    if not rows:
-        return None
-    props = rows[0]["d"]["properties"]
-    eq_ids = sorted([x for x in (rows[0].get("eq_ids") or []) if x])
+def _doc_from_row(props: Dict[str, Any], eq_ids: List[str], include_draft: bool = False) -> DocumentItem:
+    warnings_list: List[str] = []
+    if props.get("warnings_json"):
+        try:
+            warnings_list = json.loads(props["warnings_json"])
+        except Exception:
+            warnings_list = []
+
+    draft_preview: Optional[IngestionPreviewResponse] = None
+    if include_draft and props.get("draft_json"):
+        try:
+            draft_preview = IngestionPreviewResponse.model_validate_json(props["draft_json"])
+        except Exception:
+            draft_preview = None
+
     return DocumentItem(
         id=props.get("id", ""),
         filename=props.get("filename", ""),
@@ -609,8 +897,107 @@ def get_document(document_id: str, client: RelateClient = relate_client) -> Opti
         source_path=props.get("source_path", ""),
         extracted_text=props.get("extracted_text", ""),
         ingested_at=props.get("ingested_at"),
-        mentioned_equipment=eq_ids,
+        mentioned_equipment=sorted([x for x in eq_ids if x]),
+        workspace_id=props.get("workspace_id", "default"),
+        processing_status=props.get("processing_status", "ingested"),
+        file_size_bytes=int(props.get("file_size_bytes") or 0),
+        extraction_method=props.get("extraction_method", ""),
+        warnings=warnings_list,
+        draft_preview=draft_preview,
     )
+
+
+def list_documents(
+    client: RelateClient = relate_client,
+    workspace_id: Optional[str] = None,
+) -> List[DocumentItem]:
+    if not client.db_path.exists():
+        return []
+    if workspace_id:
+        rows = client.execute_read(
+            """
+            MATCH (d:Document {workspace_id: $workspace_id})
+            OPTIONAL MATCH (e:Equipment)-[:DOCUMENTED_IN]->(d)
+            RETURN d, collect(DISTINCT e.id) AS eq_ids
+            ORDER BY d.ingested_at DESC, d.filename ASC
+            """,
+            {"workspace_id": workspace_id},
+        )
+    else:
+        rows = client.execute_read(
+            """
+            MATCH (d:Document)
+            OPTIONAL MATCH (e:Equipment)-[:DOCUMENTED_IN]->(d)
+            RETURN d, collect(DISTINCT e.id) AS eq_ids
+            ORDER BY d.ingested_at DESC, d.filename ASC
+            """
+        )
+    return [_doc_from_row(row["d"]["properties"], row.get("eq_ids") or []) for row in rows]
+
+
+def get_document(
+    document_id: str,
+    client: RelateClient = relate_client,
+    workspace_id: Optional[str] = None,
+) -> Optional[DocumentItem]:
+    if not client.db_path.exists():
+        return None
+    if workspace_id:
+        rows = client.execute_read(
+            """
+            MATCH (d:Document)
+            WHERE d.workspace_id = $workspace_id AND (d.id = $id OR d.filename = $id)
+            OPTIONAL MATCH (e:Equipment)-[:DOCUMENTED_IN]->(d)
+            RETURN d, collect(DISTINCT e.id) AS eq_ids
+            LIMIT 1
+            """,
+            {"id": document_id, "workspace_id": workspace_id},
+        )
+    else:
+        rows = client.execute_read(
+            """
+            MATCH (d:Document)
+            WHERE d.id = $id OR d.filename = $id
+            OPTIONAL MATCH (e:Equipment)-[:DOCUMENTED_IN]->(d)
+            RETURN d, collect(DISTINCT e.id) AS eq_ids
+            LIMIT 1
+            """,
+            {"id": document_id},
+        )
+    if not rows:
+        return None
+    return _doc_from_row(rows[0]["d"]["properties"], rows[0].get("eq_ids") or [], include_draft=True)
+
+
+def delete_document(
+    document_id: str,
+    workspace_id: str,
+    client: RelateClient = relate_client,
+) -> Optional[str]:
+    """Delete a workspace-owned Document node from Relate and return its stored source_path."""
+    rows = client.execute_read(
+        """
+        MATCH (d:Document {id: $id, workspace_id: $workspace_id})
+        RETURN d.source_path AS source_path
+        LIMIT 1
+        """,
+        {"id": document_id, "workspace_id": workspace_id},
+    )
+    if not rows:
+        return None
+    source_path = rows[0].get("source_path") or ""
+    client.execute_write_batch(
+        [
+            (
+                """
+                MATCH (d:Document {id: $id, workspace_id: $workspace_id})
+                DETACH DELETE d
+                """,
+                {"id": document_id, "workspace_id": workspace_id},
+            )
+        ]
+    )
+    return source_path
 
 
 def get_full_graph(
@@ -618,15 +1005,24 @@ def get_full_graph(
     include_documents: bool = True,
     include_maintenance: bool = True,
     include_pipelines: bool = False,
+    include_safety: bool = True,
+    workspace_id: Optional[str] = None,
 ) -> GraphPayload:
-    """Retrieve the live knowledge graph from Relate for visualization."""
+    """Retrieve the live knowledge graph from Relate for visualization (scoped by workspace_id)."""
+    if not client.db_path.exists():
+        return GraphPayload(nodes=[], edges=[], metadata={"node_count": 0, "edge_count": 0})
+
+    ws_filter = "{workspace_id: $workspace_id}" if workspace_id else ""
+    params = {"workspace_id": workspace_id} if workspace_id else {}
+
     eq_rows = client.execute_read(
-        """
-        MATCH (e:Equipment)
+        f"""
+        MATCH (e:Equipment {ws_filter})
         OPTIONAL MATCH (e)-[:HAS_MAINTENANCE_RECORD]->(m:MaintenanceRecord)
         RETURN e, labels(e) AS lbls, collect(m) AS records
         ORDER BY e.id
-        """
+        """,
+        params,
     )
 
     nodes: Dict[str, GraphNodeDTO] = {}
@@ -658,10 +1054,11 @@ def get_full_graph(
         )
 
     rel_rows = client.execute_read(
-        """
-        MATCH (a:Equipment)-[r:FEEDS|DISCHARGES_TO|CONNECTED_TO]->(b:Equipment)
+        f"""
+        MATCH (a:Equipment {ws_filter})-[r:FEEDS|DISCHARGES_TO|CONNECTED_TO]->(b:Equipment {ws_filter})
         RETURN a.id AS src, b.id AS dst, type(r) AS rtype, properties(r) AS rprops
-        """
+        """,
+        params,
     )
     for row in rel_rows:
         rprops = dict(row.get("rprops") or {})
@@ -676,11 +1073,12 @@ def get_full_graph(
 
     if include_maintenance:
         mr_rows = client.execute_read(
-            """
-            MATCH (e:Equipment)-[r:HAS_MAINTENANCE_RECORD]->(m:MaintenanceRecord)
+            f"""
+            MATCH (e:Equipment {ws_filter})-[r:HAS_MAINTENANCE_RECORD]->(m:MaintenanceRecord {ws_filter})
             RETURN e.id AS eq_id, m, labels(m) AS lbls
             ORDER BY m.id
-            """
+            """,
+            params,
         )
         for row in mr_rows:
             mprops = dict(row["m"]["properties"])
@@ -711,13 +1109,53 @@ def get_full_graph(
                 },
             )
 
+    if include_safety:
+        saf_rows = client.execute_read(
+            f"""
+            MATCH (s:SafetyNote {ws_filter})
+            OPTIONAL MATCH (e:Equipment {ws_filter})-[:HAS_SAFETY_NOTE]->(s)
+            RETURN s, labels(s) AS lbls, e.id AS eq_id
+            ORDER BY s.id
+            """,
+            params,
+        )
+        for row in saf_rows:
+            sprops = dict(row["s"]["properties"])
+            sid = sprops.get("id", "")
+            if not sid:
+                continue
+            nodes[sid] = GraphNodeDTO(
+                id=sid,
+                label=f"{sid} · {sprops.get('hazard_type', 'Safety')}",
+                node_category="SafetyNote",
+                equipment_type="SafetyNote",
+                labels=list(row.get("lbls") or ["SafetyNote"]),
+                properties=sprops,
+                has_active_issue=str(sprops.get("severity", "")).lower() == "high",
+                highest_severity=sprops.get("severity"),
+            )
+            eq_id = row.get("eq_id") or sprops.get("equipment_id")
+            if eq_id and eq_id in nodes:
+                edge_id = f"{eq_id}->HAS_SAFETY_NOTE->{sid}"
+                edges[edge_id] = GraphEdgeDTO(
+                    id=edge_id,
+                    source=eq_id,
+                    target=sid,
+                    type="HAS_SAFETY_NOTE",
+                    properties={
+                        "source_document": sprops.get("source_document", ""),
+                        "evidence": sprops.get("requirement", ""),
+                    },
+                )
+
     if include_documents:
         doc_rows = client.execute_read(
-            """
-            MATCH (d:Document)
+            f"""
+            MATCH (d:Document {ws_filter})
             OPTIONAL MATCH (e:Equipment)-[r:DOCUMENTED_IN]->(d)
             RETURN d, labels(d) AS lbls, collect(e.id) AS eq_ids
-            """
+            """,
+            params,
         )
         for row in doc_rows:
             dprops = dict(row["d"]["properties"])
@@ -734,6 +1172,7 @@ def get_full_graph(
                     "id": did,
                     "filename": dprops.get("filename", ""),
                     "document_type": dprops.get("document_type", ""),
+                    "processing_status": dprops.get("processing_status", "ingested"),
                     "source_path": dprops.get("source_path", ""),
                     "ingested_at": dprops.get("ingested_at", ""),
                     "text_preview": (dprops.get("extracted_text", "")[:240]),
@@ -752,10 +1191,11 @@ def get_full_graph(
 
     if include_pipelines:
         pl_rows = client.execute_read(
-            """
-            MATCH (pl:Pipeline)
+            f"""
+            MATCH (pl:Pipeline {ws_filter})
             RETURN pl, labels(pl) AS lbls
-            """
+            """,
+            params,
         )
         for row in pl_rows:
             pprops = dict(row["pl"]["properties"])
@@ -777,6 +1217,7 @@ def get_full_graph(
         metadata={
             "node_count": len(nodes),
             "edge_count": len(edges),
+            "workspace_id": workspace_id or "all",
             "database": str(client.db_path),
         },
     )
@@ -786,13 +1227,26 @@ def find_shortest_path(
     source_id: str,
     target_id: str,
     client: RelateClient = relate_client,
+    workspace_id: Optional[str] = None,
 ) -> Dict[str, Any]:
-    query = """
-    MATCH p = shortestPath((a:Equipment {id: $source})-[*..8]-(b:Equipment {id: $target}))
-    RETURN [n IN nodes(p) | n.id] AS node_ids,
-           [r IN relationships(p) | {type: type(r), properties: properties(r)}] AS rels
-    """
-    rows = client.execute_read(query, {"source": source_id, "target": target_id})
+    if not client.db_path.exists():
+        return {"found": False, "node_ids": [], "edge_ids": [], "steps": [], "cypher": ""}
+    if workspace_id:
+        query = """
+        MATCH p = shortestPath((a:Equipment {id: $source, workspace_id: $workspace_id})-[*..8]-(b:Equipment {id: $target, workspace_id: $workspace_id}))
+        RETURN [n IN nodes(p) | n.id] AS node_ids,
+               [r IN relationships(p) | {type: type(r), properties: properties(r)}] AS rels
+        """
+        params = {"source": source_id, "target": target_id, "workspace_id": workspace_id}
+    else:
+        query = """
+        MATCH p = shortestPath((a:Equipment {id: $source})-[*..8]-(b:Equipment {id: $target}))
+        RETURN [n IN nodes(p) | n.id] AS node_ids,
+               [r IN relationships(p) | {type: type(r), properties: properties(r)}] AS rels
+        """
+        params = {"source": source_id, "target": target_id}
+
+    rows = client.execute_read(query, params)
     if not rows:
         return {"found": False, "node_ids": [], "edge_ids": [], "steps": [], "cypher": query.strip()}
 

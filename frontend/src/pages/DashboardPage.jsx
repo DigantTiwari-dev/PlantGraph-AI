@@ -5,17 +5,20 @@ import {
   ArrowRight,
   Bot,
   Cpu,
+  Database,
   FileText,
+  FileUp,
   GitBranch,
   RefreshCw,
   Wrench,
 } from 'lucide-react'
-import { fetchDashboardStats } from '../services/api'
+import { fetchDashboardStats, seedDemoDataset } from '../services/api'
 import { SeverityBadge, StatusBadge } from '../components/StatusBadge'
 
 export default function DashboardPage({ onNavigate, onAskDemo }) {
   const [stats, setStats] = useState(null)
   const [loading, setLoading] = useState(true)
+  const [seeding, setSeeding] = useState(false)
   const [error, setError] = useState(null)
 
   const loadStats = async () => {
@@ -28,6 +31,19 @@ export default function DashboardPage({ onNavigate, onAskDemo }) {
       setError(err.response?.data?.detail || err.message || 'Failed to load dashboard stats')
     } finally {
       setLoading(false)
+    }
+  }
+
+  const handleLoadDemo = async () => {
+    setSeeding(true)
+    setError(null)
+    try {
+      await seedDemoDataset()
+      await loadStats()
+    } catch (err) {
+      setError(err.response?.data?.detail || err.message || 'Failed to load demo dataset')
+    } finally {
+      setSeeding(false)
     }
   }
 
@@ -110,13 +126,21 @@ export default function DashboardPage({ onNavigate, onAskDemo }) {
             Live knowledge graph state persisted in Relate (`plantgraph.rl`)
           </p>
         </div>
-        <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center gap-3">
           <button
             onClick={loadStats}
             className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg border border-slate-700 bg-slate-900 hover:bg-slate-800 text-xs font-medium text-slate-200 cursor-pointer"
           >
             <RefreshCw className="w-3.5 h-3.5" />
             Refresh
+          </button>
+          <button
+            onClick={handleLoadDemo}
+            disabled={seeding}
+            className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg border border-cyan-500/40 bg-cyan-500/10 hover:bg-cyan-500/20 text-xs font-medium text-cyan-300 cursor-pointer"
+          >
+            <Database className="w-3.5 h-3.5" />
+            <span>{seeding ? 'Loading Demo...' : 'Load Demo Dataset'}</span>
           </button>
           <button
             onClick={() =>
@@ -131,6 +155,36 @@ export default function DashboardPage({ onNavigate, onAskDemo }) {
           </button>
         </div>
       </div>
+
+      {stats.total_equipment === 0 && (
+        <div className="rounded-xl border border-dashed border-slate-700 bg-[#111827] p-6 flex flex-wrap items-center justify-between gap-4">
+          <div className="space-y-1">
+            <h3 className="text-sm font-semibold text-slate-100">
+              Your workspace is currently empty
+            </h3>
+            <p className="text-xs text-slate-400">
+              Upload your own P&IDs, datasheets, and maintenance reports, or load the synthetic water-treatment plant dataset into your isolated workspace.
+            </p>
+          </div>
+          <div className="flex items-center gap-2.5">
+            <button
+              onClick={() => onNavigate('ingestion')}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 text-xs font-semibold cursor-pointer"
+            >
+              <FileUp className="w-3.5 h-3.5" />
+              Upload Documents
+            </button>
+            <button
+              onClick={handleLoadDemo}
+              disabled={seeding}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-slate-700 bg-slate-900 hover:bg-slate-800 text-xs font-medium text-slate-200 cursor-pointer"
+            >
+              <Database className="w-3.5 h-3.5 text-cyan-400" />
+              Load Demo Dataset
+            </button>
+          </div>
+        </div>
+      )}
 
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         {kpis.map((kpi) => {
