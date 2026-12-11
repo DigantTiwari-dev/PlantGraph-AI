@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 from datetime import datetime, timezone
@@ -9,6 +10,7 @@ from app.database.relate_client import RelateClient, relate_client
 from app.schemas.models import (
     DocumentItem,
     EquipmentSummary,
+    EvidenceClaimDTO,
     GraphEdgeDTO,
     GraphNodeDTO,
     GraphPayload,
@@ -57,6 +59,130 @@ ALLOWED_REL_TYPES = {
 
 def make_ws_key(workspace_id: str, entity_id: str) -> str:
     return f"{workspace_id}::{entity_id}"
+
+
+def make_evidence_id(
+    workspace_id: str,
+    target_type: str,
+    target_id: str,
+    source_document: str,
+    page_number: Optional[int],
+    extracted_text: str,
+) -> str:
+    raw = f"{workspace_id}|{target_type}|{target_id}|{source_document}|{page_number or 0}|{(extracted_text or '')[:240]}"
+    return f"EV-{hashlib.sha1(raw.encode('utf-8')).hexdigest()[:16]}"
+
+
+def upsert_evidence_statements(
+    *,
+    workspace_id: str,
+    target_type: str,
+    target_id: str,
+    source_document: str,
+    source_document_id: str = "",
+    document_version: int = 1,
+    page_number: Optional[int] = None,
+    extracted_text: str = "",
+    bbox: Optional[List[float]] = None,
+    extraction_method: str = "",
+    extraction_confidence: float = 1.0,
+    confidence_label: str = "verified",
+    verification_status: str = "verified",
+    reviewer_id: str = "",
+    reviewed_at: str = "",
+    document_checksum: str = "",
+    target_label: str = "",
+    evidence_id: Optional[str] = None,
+) -> List[Tuple[str, Dict[str, Any]]]:
+    ev_id = evidence_id or make_evidence_id(
+        workspace_id=workspace_id,
+        target_type=target_type,
+        target_id=target_id,
+        source_document=source_document,
+        page_number=page_number,
+        extracted_text=extracted_text,
+    )
+    now = datetime.now(timezone.utc).isoformat()
+    ws_key = make_ws_key(workspace_id, ev_id)
+    stmt_ev = """
+    MERGE (ev:Evidence {ws_key: $ws_key})
+    SET ev.id = $id,
+        ev.workspace_id = $workspace_id,
+        ev.target_type = $target_type,
+        ev.target_id = $target_id,
+        ev.target_label = $target_label,
+        ev.source_document_id = $source_document_id,
+        ev.source_document = $source_document,
+        ev.document_version = $document_version,
+        ev.page_number = $page_number,
+        ev.extracted_text = $extracted_text,
+        ev.bbox_json = $bbox_json,
+        ev.extraction_method = $extraction_method,
+        ev.extraction_confidence = $extraction_confidence,
+        ev.confidence_label = $confidence_label,
+        ev.verification_status = $verification_status,
+        ev.reviewer_id = $reviewer_id,
+        ev.reviewed_at = $reviewed_at,
+        ev.document_checksum = $document_checksum,
+        ev.created_at = coalesce(ev.created_at, $created_at)
+    """
+    params = {
+        "ws_key": ws_key,
+        "id": ev_id,
+        "workspace_id": workspace_id,
+        "target_type": target_type,
+        "target_id": target_id,
+        "target_label": target_label or target_id,
+        "source_document_id": source_document_id or "",
+        "source_document": source_document or "",
+        "document_version": int(document_version or 1),
+        "page_number": int(page_number) if page_number is not None else 0,
+        "extracted_text": extracted_text or "",
+        "bbox_json": json.dumps(bbox) if bbox else "",
+        "extraction_method": extraction_method or "",
+        "extraction_confidence": float(extraction_confidence),
+        "confidence_label": confidence_label or "verified",
+        "verification_status": verification_status or "verified",
+        "reviewer_id": reviewer_id or "",
+        "reviewed_at": reviewed_at or (now if verification_status in {"verified", "rejected", "superseded"} else ""),
+        "document_checksum": document_checksum or "",
+        "created_at": now,
+    }
+    stmts: List[Tuple[str, Dict[str, Any]]] = [(stmt_ev, params)]
+    if target_type == "node":
+        stmts.append(
+            (
+                """
+                MATCH (e:Equipment {id: $target_id, workspace_id: $workspace_id}),
+                      (ev:Evidence {ws_key: $ws_key})
+                MERGE (e)-[:HAS_EVIDENCE]->(ev)
+                """,
+                {"target_id": target_id, "workspace_id": workspace_id, "ws_key": ws_key},
+            )
+        )
+    if source_document_id:
+        stmts.append(
+            (
+                """
+                MATCH (ev:Evidence {ws_key: $ws_key}),
+                      (d:Document {id: $doc_id, workspace_id: $workspace_id})
+                MERGE (ev)-[:FROM_DOCUMENT]->(d)
+                """,
+                {"ws_key": ws_key, "doc_id": source_document_id, "workspace_id": workspace_id},
+            )
+        )
+    elif source_document:
+        stmts.append(
+            (
+                """
+                MATCH (ev:Evidence {ws_key: $ws_key}),
+                      (d:Document {filename: $filename, workspace_id: $workspace_id})
+                MERGE (ev)-[:FROM_DOCUMENT]->(d)
+                """,
+                {"ws_key": ws_key, "filename": source_document, "workspace_id": workspace_id},
+            )
+        )
+    return stmts
 
 
 def sanitize_equipment_label(equipment_type: str) -> str:
@@ -214,15 +340,15 @@ def upsert_relationship_statements(
     MERGE (src)-[r:{safe_rel} {{ws_edge_key: $ws_edge_key}}]->(dst)
     SET r.edge_key = $edge_key,
         r.workspace_id = $workspace_id,
-        r.line_tag = $line_tag,
-        r.evidence = $evidence,
-        r.source_document = $source_document,
-        r.confidence = $confidence,
-        r.verified = $verified,
-        r.page = $page,
-        r.bbox_json = $bbox_json,
-        r.extraction_method = $extraction_method,
-        r.review_status = $review_status
+        r.line_tag = CASE WHEN coalesce(r.line_tag, '') = '' THEN $line_tag ELSE r.line_tag END,
+        r.evidence = CASE WHEN coalesce(r.evidence, '') = '' THEN $evidence ELSE r.evidence END,
+        r.source_document = CASE WHEN coalesce(r.source_document, '') = '' THEN $source_document ELSE r.source_document END,
+        r.confidence = CASE WHEN coalesce(r.verified, false) = true THEN coalesce(r.confidence, 'verified') ELSE $confidence END,
+        r.verified = CASE WHEN coalesce(r.verified, false) = true THEN true ELSE $verified END,
+        r.page = CASE WHEN coalesce(r.page, 0) = 0 THEN $page ELSE r.page END,
+        r.bbox_json = CASE WHEN coalesce(r.bbox_json, '') = '' THEN $bbox_json ELSE r.bbox_json END,
+        r.extraction_method = CASE WHEN coalesce(r.extraction_method, '') = '' THEN $extraction_method ELSE r.extraction_method END,
+        r.review_status = CASE WHEN coalesce(r.review_status, '') = 'approved' THEN 'approved' ELSE $review_status END
     """
     stmts.append(
         (
@@ -694,6 +820,7 @@ def upsert_document_statements(
     warnings: Optional[List[str]] = None,
     draft_json: Optional[str] = None,
     document_version: int = 1,
+    document_checksum: str = "",
 ) -> List[Tuple[str, Dict[str, Any]]]:
     timestamp = ingested_at or datetime.now(timezone.utc).isoformat()
     ws_key = make_ws_key(workspace_id, doc_id)
@@ -712,6 +839,7 @@ def upsert_document_statements(
                 d.file_size_bytes = $file_size_bytes,
                 d.extraction_method = $extraction_method,
                 d.document_version = $document_version,
+                d.checksum = CASE WHEN $checksum <> '' THEN $checksum ELSE coalesce(d.checksum, '') END,
                 d.warnings_json = $warnings_json,
                 d.draft_json = CASE WHEN $draft_json <> '' THEN $draft_json ELSE coalesce(d.draft_json, '') END
             WITH d
@@ -733,6 +861,7 @@ def upsert_document_statements(
                 "file_size_bytes": int(file_size_bytes),
                 "extraction_method": extraction_method,
                 "document_version": int(document_version),
+                "checksum": document_checksum or "",
                 "warnings_json": json.dumps(warnings or [], ensure_ascii=False),
                 "draft_json": draft_json or "",
             },
@@ -879,6 +1008,8 @@ def save_document_draft(
                     d.processing_status = $processing_status,
                     d.file_size_bytes = $file_size_bytes,
                     d.extraction_method = $extraction_method,
+                    d.document_version = $document_version,
+                    d.checksum = CASE WHEN $checksum <> '' THEN $checksum ELSE coalesce(d.checksum, '') END,
                     d.warnings_json = $warnings_json,
                     d.draft_json = $draft_json
                 WITH d
@@ -900,6 +1031,8 @@ def save_document_draft(
                     "processing_status": preview.processing_status,
                     "file_size_bytes": preview.file_size_bytes,
                     "extraction_method": preview.extraction_method,
+                    "document_version": int(getattr(preview, "document_version", 1) or 1),
+                    "checksum": getattr(preview, "document_checksum", "") or "",
                     "warnings_json": json.dumps(preview.warnings or [], ensure_ascii=False),
                     "draft_json": draft_json,
                 },
@@ -1135,8 +1268,14 @@ def get_equipment_connections(
                         line_tag=rprops.get("line_tag") or None,
                         evidence=rprops.get("evidence") or None,
                         source_document=rprops.get("source_document") or None,
+                        page=rprops.get("page") or None,
                         confidence=rprops.get("confidence", "verified"),
                         verified=bool(rprops.get("verified", True)),
+                        verification_status=(
+                            rprops.get("verification_status")
+                            or ("verified" if bool(rprops.get("verified", True)) else "unverified")
+                        ),
+                        evidence_count=int(rprops.get("evidence_count") or (1 if rprops.get("evidence") else 0)),
                     )
 
     return {
@@ -1322,6 +1461,8 @@ def _doc_from_row(props: Dict[str, Any], eq_ids: List[str], include_draft: bool 
         processing_status=props.get("processing_status", "ingested"),
         file_size_bytes=int(props.get("file_size_bytes") or 0),
         extraction_method=props.get("extraction_method", ""),
+        document_checksum=props.get("checksum", ""),
+        document_version=int(props.get("document_version") or 1),
         warnings=warnings_list,
         draft_preview=draft_preview,
     )
@@ -1867,3 +2008,192 @@ def find_shortest_path(
         "steps": steps,
         "cypher": query.strip(),
     }
+
+
+def _evidence_dto_from_props(props: Dict[str, Any]) -> EvidenceClaimDTO:
+    bbox: Optional[List[float]] = None
+    raw_bbox = props.get("bbox_json")
+    if raw_bbox:
+        try:
+            parsed = json.loads(raw_bbox) if isinstance(raw_bbox, str) else raw_bbox
+            if isinstance(parsed, list):
+                bbox = [float(x) for x in parsed[:4]]
+        except Exception:
+            bbox = None
+    return EvidenceClaimDTO(
+        id=props.get("id", ""),
+        workspace_id=props.get("workspace_id", "PLANT-01"),
+        target_type=props.get("target_type", "node"),
+        target_id=props.get("target_id", ""),
+        target_label=props.get("target_label", ""),
+        source_document_id=props.get("source_document_id", ""),
+        source_document=props.get("source_document", ""),
+        document_version=int(props.get("document_version") or 1),
+        page_number=(int(props["page_number"]) if props.get("page_number") not in (None, 0, "") else None),
+        extracted_text=props.get("extracted_text", ""),
+        bbox=bbox,
+        extraction_method=props.get("extraction_method", ""),
+        extraction_confidence=float(props.get("extraction_confidence") if props.get("extraction_confidence") is not None else 1.0),
+        confidence_label=props.get("confidence_label", "verified"),
+        verification_status=props.get("verification_status", "verified"),
+        reviewer_id=props.get("reviewer_id", ""),
+        reviewed_at=props.get("reviewed_at", ""),
+        document_checksum=props.get("document_checksum", ""),
+        created_at=props.get("created_at", ""),
+    )
+
+
+def list_evidence_claims(
+    *,
+    workspace_id: str,
+    target_id: Optional[str] = None,
+    target_type: Optional[str] = None,
+    verification_status: Optional[str] = None,
+    source_document: Optional[str] = None,
+    client: RelateClient = relate_client,
+) -> List[EvidenceClaimDTO]:
+    if not client.store_exists():
+        return []
+    clauses = ["ev.workspace_id = $workspace_id"]
+    params: Dict[str, Any] = {"workspace_id": workspace_id}
+    if target_id:
+        clauses.append("ev.target_id = $target_id")
+        params["target_id"] = target_id
+    if target_type:
+        clauses.append("ev.target_type = $target_type")
+        params["target_type"] = target_type
+    if verification_status:
+        clauses.append("ev.verification_status = $verification_status")
+        params["verification_status"] = verification_status
+    if source_document:
+        clauses.append("ev.source_document = $source_document")
+        params["source_document"] = source_document
+    where_sql = " AND ".join(clauses)
+    rows = client.execute_read(
+        f"""
+        MATCH (ev:Evidence)
+        WHERE {where_sql}
+        RETURN ev
+        ORDER BY ev.created_at DESC, ev.id ASC
+        """,
+        params,
+    )
+    return [_evidence_dto_from_props(r["ev"]["properties"]) for r in rows]
+
+
+def update_evidence_claim_status(
+    *,
+    evidence_id: str,
+    verification_status: str,
+    reviewer_id: str,
+    workspace_id: str,
+    note: Optional[str] = None,
+    client: RelateClient = relate_client,
+) -> Optional[EvidenceClaimDTO]:
+    rows = client.execute_read(
+        "MATCH (ev:Evidence {id: $id, workspace_id: $workspace_id}) RETURN ev LIMIT 1",
+        {"id": evidence_id, "workspace_id": workspace_id},
+    )
+    if not rows:
+        return None
+    now = datetime.now(timezone.utc).isoformat()
+    client.execute_write_batch(
+        [
+            (
+                """
+                MATCH (ev:Evidence {id: $id, workspace_id: $workspace_id})
+                SET ev.verification_status = $status,
+                    ev.reviewer_id = $reviewer_id,
+                    ev.reviewed_at = $reviewed_at,
+                    ev.review_note = coalesce($note, ev.review_note, '')
+                """,
+                {
+                    "id": evidence_id,
+                    "workspace_id": workspace_id,
+                    "status": verification_status,
+                    "reviewer_id": reviewer_id,
+                    "reviewed_at": now,
+                    "note": note or "",
+                },
+            )
+        ]
+    )
+    updated = client.execute_read(
+        "MATCH (ev:Evidence {id: $id, workspace_id: $workspace_id}) RETURN ev LIMIT 1",
+        {"id": evidence_id, "workspace_id": workspace_id},
+    )
+    return _evidence_dto_from_props(updated[0]["ev"]["properties"]) if updated else None
+
+
+def backfill_workspace_evidence(
+    *,
+    workspace_id: str,
+    client: RelateClient = relate_client,
+) -> int:
+    """Backward-compatible migration ensuring existing Equipment & Edges have :Evidence nodes."""
+    if not client.store_exists():
+        return 0
+    stmts: List[Tuple[str, Dict[str, Any]]] = []
+    eq_rows = client.execute_read(
+        """
+        MATCH (e:Equipment {workspace_id: $ws})
+        OPTIONAL MATCH (e)-[:HAS_EVIDENCE]->(ev:Evidence)
+        WITH e, count(ev) AS ev_count
+        WHERE ev_count = 0 AND coalesce(e.source_document, '') <> ''
+        RETURN e
+        """,
+        {"ws": workspace_id},
+    )
+    for row in eq_rows:
+        props = row["e"]["properties"]
+        stmts.extend(
+            upsert_evidence_statements(
+                workspace_id=workspace_id,
+                target_type="node",
+                target_id=props.get("id", ""),
+                target_label=props.get("name", ""),
+                source_document=props.get("source_document", ""),
+                document_version=int(props.get("document_version") or 1),
+                page_number=int(props["page"]) if props.get("page") else None,
+                extracted_text=props.get("description") or f"{props.get('id')} verified equipment record",
+                extraction_method=props.get("extraction_method") or "legacy_backfill",
+                confidence_label=props.get("confidence") or "verified",
+                verification_status="verified" if props.get("review_status", "approved") == "approved" else "unverified",
+            )
+        )
+
+    rel_rows = client.execute_read(
+        """
+        MATCH (a:Equipment {workspace_id: $ws})-[r:FEEDS|DISCHARGES_TO|CONNECTED_TO|INSTALLED_IN|MEASURED_BY|CONTROLLED_BY]->(b:Equipment {workspace_id: $ws})
+        WHERE coalesce(r.source_document, '') <> '' OR coalesce(r.evidence, '') <> ''
+        RETURN a.id AS src, b.id AS dst, type(r) AS rel_type, properties(r) AS props
+        """,
+        {"ws": workspace_id},
+    )
+    existing_rel_evs = {
+        (ev.target_id, ev.source_document)
+        for ev in list_evidence_claims(workspace_id=workspace_id, target_type="relationship", client=client)
+    }
+    for row in rel_rows:
+        rprops = row.get("props") or {}
+        edge_key = rprops.get("edge_key") or f"{row['src']}->{row['rel_type']}->{row['dst']}->{rprops.get('line_tag') or ''}"
+        src_doc = rprops.get("source_document") or "Legacy Graph"
+        if (edge_key, src_doc) in existing_rel_evs:
+            continue
+        stmts.extend(
+            upsert_evidence_statements(
+                workspace_id=workspace_id,
+                target_type="relationship",
+                target_id=edge_key,
+                target_label=f"{row['src']} -> {row['rel_type']} -> {row['dst']}",
+                source_document=src_doc,
+                page_number=int(rprops["page"]) if rprops.get("page") else None,
+                extracted_text=rprops.get("evidence") or f"{row['src']} {row['rel_type']} {row['dst']}",
+                extraction_method=rprops.get("extraction_method") or "legacy_backfill",
+                confidence_label=rprops.get("confidence") or "verified",
+                verification_status="verified" if bool(rprops.get("verified", True)) else "unverified",
+            )
+        )
+    if stmts:
+        client.execute_write_batch(stmts)
+    return len(stmts)

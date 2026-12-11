@@ -40,6 +40,12 @@ class Settings(BaseSettings):
     batch_max_retries: int = 3
     batch_stale_upload_hours: int = 24
 
+    # Optional P&ID OCR settings
+    enable_ocr: bool = True
+    tesseract_cmd: str = ""
+    ocr_min_chars_per_page: int = 25
+    ocr_dpi: int = 200
+
     def resolve_path(self, raw_path: str) -> Path:
         path = Path(raw_path)
         if not path.is_absolute():

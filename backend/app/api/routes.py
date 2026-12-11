@@ -9,8 +9,13 @@ from app.agent.checkpointing import get_checkpointer
 from app.agent.graph_agent import run_agent_query
 from app.agent.llm_provider import get_active_provider, has_llm_configured, redact_secret
 from app.agent.memory import delete_memory, list_memories, store_memory_record, update_memory
-from app.auth.dependencies import get_current_user
+from app.auth.dependencies import get_current_user, require_role
 from app.config import settings
+from app.database.graph_store import (
+    backfill_workspace_evidence,
+    list_evidence_claims,
+    update_evidence_claim_status,
+)
 from app.database.relate_client import RelateDatabaseError, relate_client
 from app.ingestion.extractor import ALLOWED_EXTENSIONS, MAX_FILE_SIZE_BYTES
 from app.schemas.models import (
@@ -32,6 +37,8 @@ from app.schemas.models import (
     BatchDocumentItem,
     BatchJobSummary,
     BatchRejectRequest,
+    ConflictRecordItem,
+    ConflictResolutionRequest,
     ConversationHistoryResponse,
     ConversationThreadItem,
     DashboardStatsResponse,
@@ -39,10 +46,15 @@ from app.schemas.models import (
     DeletionImpactRequest,
     DocumentItem,
     EquipmentSummary,
+    EvidenceClaimDTO,
+    EvidenceStatusUpdateRequest,
     GraphPayload,
     IngestionConfirmRequest,
     IngestionConfirmResponse,
     IngestionPreviewResponse,
+    JudgeRunResponse,
+    JudgeScenarioInfo,
+    KnowledgeHealthResponse,
     MaintenanceRecordItem,
     MultiUploadResponse,
     RecordSummaryItem,
@@ -74,7 +86,7 @@ def dashboard_stats(current_user: UserProfile = Depends(get_current_user)):
 
 
 @router.post("/workspace/seed-demo")
-def seed_workspace_demo(current_user: UserProfile = Depends(get_current_user)):
+def seed_workspace_demo(current_user: UserProfile = Depends(require_role("admin"))):
     try:
         return plant_service.seed_demo_for_workspace(workspace_id=current_user.workspace_id)
     except RelateDatabaseError as exc:
@@ -196,6 +208,7 @@ def query_agent(
             payload.question,
             workspace_id=current_user.workspace_id,
             user_id=current_user.id,
+            user_role=current_user.workspace_role,
             thread_id=payload.thread_id,
         )
         if not (res.answer or "").strip():
@@ -252,7 +265,7 @@ def get_agent_thread_history(
 @router.delete("/agent/threads/{thread_id}")
 def delete_agent_thread(
     thread_id: str,
-    current_user: UserProfile = Depends(get_current_user),
+    current_user: UserProfile = Depends(require_role("admin")),
 ):
     saver = get_checkpointer()
     deleted = saver.delete_user_thread(
@@ -290,7 +303,7 @@ async def _handle_preview_upload(
 @router.post("/documents/upload", response_model=MultiUploadResponse)
 async def upload_documents(
     files: List[UploadFile] = File(...),
-    current_user: UserProfile = Depends(get_current_user),
+    current_user: UserProfile = Depends(require_role("reviewer", "admin")),
 ):
     if not files:
         raise HTTPException(status_code=400, detail="No files provided.")
@@ -322,7 +335,7 @@ async def upload_documents(
 @router.post("/ingestion/preview", response_model=IngestionPreviewResponse)
 async def preview_ingestion(
     file: UploadFile = File(...),
-    current_user: UserProfile = Depends(get_current_user),
+    current_user: UserProfile = Depends(require_role("reviewer", "admin")),
 ):
     return await _handle_preview_upload(file, current_user)
 
@@ -330,12 +343,13 @@ async def preview_ingestion(
 @router.post("/ingestion/confirm", response_model=IngestionConfirmResponse)
 def confirm_ingestion(
     payload: IngestionConfirmRequest,
-    current_user: UserProfile = Depends(get_current_user),
+    current_user: UserProfile = Depends(require_role("reviewer", "admin")),
 ):
     try:
         return plant_service.confirm_ingestion(
             payload,
             workspace_id=current_user.workspace_id,
+            reviewer_id=current_user.id,
         )
     except RelateDatabaseError as exc:
         raise HTTPException(status_code=503, detail=f"Failed to write to Relate: {exc}") from exc
@@ -364,7 +378,7 @@ def get_document(document_id: str, current_user: UserProfile = Depends(get_curre
 def reclassify_document(
     document_id: str,
     document_type: str = Query(..., min_length=2),
-    current_user: UserProfile = Depends(get_current_user),
+    current_user: UserProfile = Depends(require_role("reviewer", "admin")),
 ):
     try:
         preview = plant_service.reclassify_document_draft(
@@ -381,7 +395,7 @@ def reclassify_document(
 
 
 @router.post("/documents/{document_id}/reject")
-def reject_document(document_id: str, current_user: UserProfile = Depends(get_current_user)):
+def reject_document(document_id: str, current_user: UserProfile = Depends(require_role("reviewer", "admin"))):
     try:
         rejected = plant_service.reject_document_extraction(
             document_id,
@@ -398,7 +412,7 @@ def reject_document(document_id: str, current_user: UserProfile = Depends(get_cu
 
 
 @router.delete("/documents/{document_id}")
-def delete_document(document_id: str, current_user: UserProfile = Depends(get_current_user)):
+def delete_document(document_id: str, current_user: UserProfile = Depends(require_role("admin"))):
     try:
         deleted = plant_service.delete_workspace_document(
             document_id,
@@ -486,7 +500,7 @@ def list_user_memories(
 @router.post("/memory", response_model=AgentMemoryItem)
 def create_user_memory(
     payload: AgentMemoryCreateRequest,
-    current_user: UserProfile = Depends(get_current_user),
+    current_user: UserProfile = Depends(require_role("reviewer", "admin")),
 ):
     try:
         rec = store_memory_record(
@@ -509,7 +523,7 @@ def create_user_memory(
 def edit_user_memory(
     memory_id: str,
     payload: AgentMemoryUpdateRequest,
-    current_user: UserProfile = Depends(get_current_user),
+    current_user: UserProfile = Depends(require_role("admin")),
 ):
     try:
         rec = update_memory(
@@ -530,7 +544,7 @@ def edit_user_memory(
 @router.delete("/memory/{memory_id}")
 def remove_user_memory(
     memory_id: str,
-    current_user: UserProfile = Depends(get_current_user),
+    current_user: UserProfile = Depends(require_role("admin")),
 ):
     try:
         deleted = delete_memory(
@@ -599,7 +613,7 @@ def analyze_records_impact(
 @router.post("/records/stage-action", response_model=ActionStageResponse)
 def stage_records_action(
     payload: ActionStageRequest,
-    current_user: UserProfile = Depends(get_current_user),
+    current_user: UserProfile = Depends(require_role("admin")),
 ):
     try:
         return record_management.stage_record_action(
@@ -636,7 +650,7 @@ def _execute_staged_impl(payload: ActionExecuteRequest, current_user: UserProfil
 @router.post("/records/execute-action", response_model=ActionExecuteResponse)
 def execute_records_action(
     payload: ActionExecuteRequest,
-    current_user: UserProfile = Depends(get_current_user),
+    current_user: UserProfile = Depends(require_role("admin")),
 ):
     return _execute_staged_impl(payload, current_user)
 
@@ -644,7 +658,7 @@ def execute_records_action(
 @router.post("/agent/actions/confirm", response_model=ActionExecuteResponse)
 def confirm_agent_staged_action(
     payload: ActionExecuteRequest,
-    current_user: UserProfile = Depends(get_current_user),
+    current_user: UserProfile = Depends(require_role("admin")),
 ):
     return _execute_staged_impl(payload, current_user)
 
@@ -652,7 +666,7 @@ def confirm_agent_staged_action(
 @router.get("/audit", response_model=list[AuditLogItem])
 def get_audit_logs(
     limit: int = Query(default=100, ge=1, le=500),
-    current_user: UserProfile = Depends(get_current_user),
+    current_user: UserProfile = Depends(require_role("admin")),
 ):
     return audit_store.list_audit_logs(workspace_id=current_user.workspace_id, limit=limit)
 
@@ -676,7 +690,7 @@ def get_batch_queue_status(current_user: UserProfile = Depends(get_current_user)
 
 
 @router.post("/batches/create")
-def create_batch_job(current_user: UserProfile = Depends(get_current_user)):
+def create_batch_job(current_user: UserProfile = Depends(require_role("reviewer", "admin"))):
     batch_id = batch_manager.create_batch(
         workspace_id=current_user.workspace_id,
         user_id=current_user.id,
@@ -688,7 +702,7 @@ def create_batch_job(current_user: UserProfile = Depends(get_current_user)):
 @router.post("/batches/upload", response_model=BatchDetailResponse)
 async def upload_batch_documents(
     files: List[UploadFile] = File(...),
-    current_user: UserProfile = Depends(get_current_user),
+    current_user: UserProfile = Depends(require_role("reviewer", "admin")),
 ):
     if not files:
         raise HTTPException(status_code=400, detail="No files provided.")
@@ -722,7 +736,7 @@ async def append_batch_files(
     batch_id: str,
     files: List[UploadFile] = File(...),
     idempotency_keys: Optional[str] = Query(default=None),
-    current_user: UserProfile = Depends(get_current_user),
+    current_user: UserProfile = Depends(require_role("reviewer", "admin")),
 ):
     if not files:
         raise HTTPException(status_code=400, detail="No files provided.")
@@ -795,7 +809,7 @@ def resolve_batch_document(
     doc_record_id: str,
     payload: IngestionPreviewResponse,
     clear_duplicate: bool = Query(default=False),
-    current_user: UserProfile = Depends(get_current_user),
+    current_user: UserProfile = Depends(require_role("reviewer", "admin")),
 ):
     doc = batch_manager.update_batch_document_resolution(
         batch_id=batch_id,
@@ -813,7 +827,7 @@ def resolve_batch_document(
 def preview_batch_approval(
     batch_id: str,
     payload: BatchApprovePreviewRequest,
-    current_user: UserProfile = Depends(get_current_user),
+    current_user: UserProfile = Depends(require_role("reviewer", "admin")),
 ):
     res = batch_manager.preview_bulk_approval(
         batch_id=batch_id,
@@ -829,7 +843,7 @@ def preview_batch_approval(
 def approve_batch(
     batch_id: str,
     payload: BatchApproveRequest,
-    current_user: UserProfile = Depends(get_current_user),
+    current_user: UserProfile = Depends(require_role("reviewer", "admin")),
 ):
     try:
         res = batch_manager.approve_batch_documents(
@@ -851,7 +865,7 @@ def approve_batch(
 @router.post("/batches/{batch_id}/retry-failed")
 def retry_failed_batch(
     batch_id: str,
-    current_user: UserProfile = Depends(get_current_user),
+    current_user: UserProfile = Depends(require_role("reviewer", "admin")),
 ):
     retried = batch_manager.retry_failed_documents(
         batch_id=batch_id,
@@ -864,7 +878,7 @@ def retry_failed_batch(
 def reject_batch_docs(
     batch_id: str,
     payload: BatchRejectRequest,
-    current_user: UserProfile = Depends(get_current_user),
+    current_user: UserProfile = Depends(require_role("reviewer", "admin")),
 ):
     cnt = batch_manager.reject_documents(
         batch_id=batch_id,
@@ -877,10 +891,348 @@ def reject_batch_docs(
 @router.post("/batches/{batch_id}/resume")
 def resume_batch_jobs(
     batch_id: str,
-    current_user: UserProfile = Depends(get_current_user),
+    current_user: UserProfile = Depends(require_role("reviewer", "admin")),
 ):
     detail = batch_manager.get_batch_detail(batch_id=batch_id, workspace_id=current_user.workspace_id)
     if detail is None:
         raise HTTPException(status_code=404, detail=f"Batch '{batch_id}' not found.")
     resumed = batch_manager.recover_interrupted_batches()
     return {"batch_id": batch_id, "resumed_count": resumed}
+
+
+# ==============================================================================
+# Edit 8 Part 3 — Streaming Telemetry, Connectors & Anomaly Alerts
+# ==============================================================================
+from app.schemas.models import (
+    TelemetryAlertAckRequest,
+    TelemetryConnectorCreate,
+    TelemetryEventIngest,
+    TelemetryMappingReviewRequest,
+    TelemetryRuleCreate,
+)
+from app.telemetry.service import TelemetryError, telemetry_service
+
+
+@router.get("/telemetry/summary")
+def get_telemetry_summary(
+    equipment_id: Optional[str] = Query(default=None),
+    metric: Optional[str] = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=500),
+    current_user: UserProfile = Depends(get_current_user),
+):
+    return telemetry_service.query_equipment_telemetry(
+        workspace_id=current_user.workspace_id,
+        equipment_id=equipment_id,
+        metric=metric,
+        limit=limit,
+    )
+
+
+@router.get("/telemetry/connectors")
+def list_telemetry_connectors(current_user: UserProfile = Depends(get_current_user)):
+    return telemetry_service.list_connectors(workspace_id=current_user.workspace_id)
+
+
+@router.post("/telemetry/connectors")
+def create_telemetry_connector(
+    payload: TelemetryConnectorCreate,
+    current_user: UserProfile = Depends(require_role("admin")),
+):
+    return telemetry_service.create_connector(
+        workspace_id=current_user.workspace_id,
+        req=payload,
+    )
+
+
+@router.post("/telemetry/connectors/{connector_id}/poll")
+def poll_telemetry_connector(
+    connector_id: str,
+    current_user: UserProfile = Depends(require_role("reviewer", "admin")),
+):
+    try:
+        return telemetry_service.poll_http_connector(
+            workspace_id=current_user.workspace_id,
+            connector_id=connector_id,
+        )
+    except TelemetryError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/telemetry/events")
+def ingest_telemetry_event(
+    payload: TelemetryEventIngest,
+    current_user: UserProfile = Depends(require_role("reviewer", "admin")),
+):
+    try:
+        return telemetry_service.ingest_event(
+            workspace_id=current_user.workspace_id,
+            event=payload,
+        )
+    except TelemetryError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/telemetry/events/batch")
+def ingest_telemetry_batch(
+    events: List[TelemetryEventIngest],
+    current_user: UserProfile = Depends(require_role("reviewer", "admin")),
+):
+    results = []
+    errors = []
+    for idx, ev in enumerate(events):
+        try:
+            results.append(telemetry_service.ingest_event(workspace_id=current_user.workspace_id, event=ev))
+        except TelemetryError as exc:
+            errors.append({"index": idx, "equipment_id": ev.equipment_id, "error": str(exc)})
+    return {"ingested": sum(1 for r in results if r["status"] == "ingested"), "results": results, "errors": errors}
+
+
+@router.post("/telemetry/import-csv")
+async def import_telemetry_csv(
+    file: UploadFile = File(...),
+    current_user: UserProfile = Depends(require_role("reviewer", "admin")),
+):
+    raw = (await file.read()).decode("utf-8", errors="ignore")
+    return telemetry_service.ingest_csv(
+        workspace_id=current_user.workspace_id,
+        csv_text=raw,
+        source_id=f"csv:{file.filename or 'upload.csv'}",
+    )
+
+
+@router.get("/telemetry/mappings")
+def list_telemetry_mappings(current_user: UserProfile = Depends(get_current_user)):
+    return telemetry_service.list_mappings(workspace_id=current_user.workspace_id)
+
+
+@router.post("/telemetry/mappings/review")
+def review_telemetry_mapping(
+    payload: TelemetryMappingReviewRequest,
+    current_user: UserProfile = Depends(require_role("reviewer", "admin")),
+):
+    try:
+        return telemetry_service.review_mapping(
+            workspace_id=current_user.workspace_id,
+            req=payload,
+        )
+    except TelemetryError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/telemetry/rules")
+def list_telemetry_rules(current_user: UserProfile = Depends(get_current_user)):
+    return telemetry_service.list_rules(workspace_id=current_user.workspace_id)
+
+
+@router.post("/telemetry/rules")
+def create_telemetry_rule(
+    payload: TelemetryRuleCreate,
+    current_user: UserProfile = Depends(require_role("admin")),
+):
+    try:
+        return telemetry_service.create_rule(
+            workspace_id=current_user.workspace_id,
+            req=payload,
+        )
+    except TelemetryError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/telemetry/alerts")
+def list_telemetry_alerts(
+    equipment_id: Optional[str] = Query(default=None),
+    status: Optional[str] = Query(default=None),
+    severity: Optional[str] = Query(default=None),
+    limit: int = Query(default=100, ge=1, le=500),
+    current_user: UserProfile = Depends(get_current_user),
+):
+    return telemetry_service.list_alerts(
+        workspace_id=current_user.workspace_id,
+        equipment_id=equipment_id,
+        status=status,
+        severity=severity,
+        limit=limit,
+    )
+
+
+@router.post("/telemetry/alerts/{alert_id}/acknowledge")
+def acknowledge_telemetry_alert(
+    alert_id: str,
+    payload: TelemetryAlertAckRequest,
+    current_user: UserProfile = Depends(require_role("reviewer", "admin")),
+):
+    updated = telemetry_service.acknowledge_alert(
+        workspace_id=current_user.workspace_id,
+        alert_id=alert_id,
+        user_email=current_user.email,
+        req=payload,
+    )
+    if updated is None:
+        raise HTTPException(status_code=404, detail=f"Telemetry alert '{alert_id}' not found.")
+    return updated
+
+
+# Phase 2 — Evidence & Provenance Endpoints
+@router.get("/evidence", response_model=list[EvidenceClaimDTO])
+def get_workspace_evidence(
+    target_id: Optional[str] = Query(default=None),
+    target_type: Optional[str] = Query(default=None),
+    verification_status: Optional[str] = Query(default=None),
+    source_document: Optional[str] = Query(default=None),
+    current_user: UserProfile = Depends(get_current_user),
+):
+    return list_evidence_claims(
+        workspace_id=current_user.workspace_id,
+        target_id=target_id,
+        target_type=target_type,
+        verification_status=verification_status,
+        source_document=source_document,
+    )
+
+
+@router.post("/evidence/backfill")
+def backfill_evidence_for_workspace(
+    current_user: UserProfile = Depends(require_role("reviewer", "admin")),
+):
+    created = backfill_workspace_evidence(workspace_id=current_user.workspace_id)
+    return {"workspace_id": current_user.workspace_id, "statements_applied": created}
+
+
+@router.post("/evidence/{evidence_id}/status", response_model=EvidenceClaimDTO)
+def update_evidence_status(
+    evidence_id: str,
+    payload: EvidenceStatusUpdateRequest,
+    current_user: UserProfile = Depends(require_role("reviewer", "admin")),
+):
+    updated = update_evidence_claim_status(
+        evidence_id=evidence_id,
+        verification_status=payload.verification_status,
+        reviewer_id=current_user.id,
+        workspace_id=current_user.workspace_id,
+        note=payload.note,
+    )
+    if updated is None:
+        raise HTTPException(status_code=404, detail=f"Evidence record '{evidence_id}' not found.")
+    audit_store.log_audit_event(
+        workspace_id=current_user.workspace_id,
+        user_id=current_user.id,
+        user_email=current_user.email,
+        action_type=f"evidence_{payload.verification_status}",
+        category="evidence",
+        scope="specific",
+        target_ids=[evidence_id],
+        affected_count=1,
+        verified_remaining=0,
+        status="succeeded",
+        details=f"target_id={updated.target_id} note={payload.note or ''}",
+    )
+    return updated
+
+
+# Phase 4 — Industrial Impact Intelligence Engine
+@router.get("/impact/{equipment_id}")
+def get_equipment_impact(
+    equipment_id: str,
+    max_depth: int = Query(default=3, ge=1, le=5),
+    current_user: UserProfile = Depends(get_current_user),
+):
+    from app.agent.tools import impact_analysis_traversal
+
+    try:
+        return impact_analysis_traversal(
+            equipment_id=equipment_id,
+            max_hops=max_depth,
+            workspace_id=current_user.workspace_id,
+        )
+    except RelateDatabaseError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+# Phase 5 — Knowledge Health, Gap Detection & Contradiction Resolution
+@router.get("/knowledge-health", response_model=KnowledgeHealthResponse)
+def get_knowledge_health(current_user: UserProfile = Depends(get_current_user)):
+    from app.services.knowledge_health import compute_knowledge_health
+
+    try:
+        return compute_knowledge_health(workspace_id=current_user.workspace_id)
+    except RelateDatabaseError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@router.get("/knowledge-health/metric/{metric_key}")
+def get_knowledge_health_metric_items(
+    metric_key: str,
+    current_user: UserProfile = Depends(get_current_user),
+):
+    from app.services.knowledge_health import compute_knowledge_health
+
+    health = compute_knowledge_health(workspace_id=current_user.workspace_id)
+    items = health.affected_by_metric.get(metric_key)
+    if items is None:
+        raise HTTPException(status_code=404, detail=f"Unknown knowledge health metric '{metric_key}'.")
+    return {
+        "metric_key": metric_key,
+        "count": len(items),
+        "items": [i.model_dump() for i in items],
+    }
+
+
+@router.get("/conflicts", response_model=list[ConflictRecordItem])
+def get_workspace_conflicts(current_user: UserProfile = Depends(get_current_user)):
+    from app.services.knowledge_health import list_workspace_conflicts
+
+    return list_workspace_conflicts(workspace_id=current_user.workspace_id)
+
+
+@router.post("/conflicts/{conflict_id}/resolve", response_model=ConflictRecordItem)
+def resolve_conflict(
+    conflict_id: str,
+    payload: ConflictResolutionRequest,
+    current_user: UserProfile = Depends(require_role("reviewer", "admin")),
+):
+    from app.services.knowledge_health import resolve_workspace_conflict
+
+    resolved = resolve_workspace_conflict(
+        conflict_id=conflict_id,
+        resolution=payload.resolution,
+        reviewer_id=current_user.id,
+        reviewer_email=current_user.email,
+        workspace_id=current_user.workspace_id,
+        note=payload.note,
+    )
+    if resolved is None:
+        raise HTTPException(status_code=404, detail=f"Conflict '{conflict_id}' not found.")
+    return resolved
+
+
+# Phase 8 — Judge Mode Benchmark Endpoints
+@router.post("/judge/setup")
+def setup_judge_mode(current_user: UserProfile = Depends(get_current_user)):
+    from app.services.judge_service import setup_judge_workspace
+
+    try:
+        return setup_judge_workspace(user_id=current_user.id)
+    except RelateDatabaseError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@router.get("/judge/scenarios", response_model=list[JudgeScenarioInfo])
+def get_judge_scenarios(current_user: UserProfile = Depends(get_current_user)):
+    from app.services.judge_service import list_judge_scenarios
+
+    return list_judge_scenarios()
+
+
+@router.post("/judge/run/{scenario_id}", response_model=JudgeRunResponse)
+def execute_judge_scenario(
+    scenario_id: str,
+    current_user: UserProfile = Depends(get_current_user),
+):
+    from app.services.judge_service import run_judge_scenario
+
+    try:
+        return run_judge_scenario(scenario_id=scenario_id, user_id=current_user.id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except RelateDatabaseError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc

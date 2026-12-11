@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from datetime import datetime, timezone
+import hashlib
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -20,6 +22,7 @@ from app.database.graph_store import (
     supersede_specification_statement,
     upsert_document_statements,
     upsert_equipment_statements,
+    upsert_evidence_statements,
     upsert_hazop_statements,
     upsert_inspection_statements,
     upsert_maintenance_statements,
@@ -87,6 +90,7 @@ def seed_demo_for_workspace(
         db_path=client.db_path,
         sample_dir=settings.sample_data_path,
         workspace_id=workspace_id,
+        include_evidence=(workspace_id != "PLANT-01"),
     )
 
 
@@ -226,10 +230,25 @@ def confirm_ingestion(
     payload: IngestionConfirmRequest,
     client: RelateClient = relate_client,
     workspace_id: str = "PLANT-01",
+    reviewer_id: Optional[str] = None,
 ) -> IngestionConfirmResponse:
+    effective_reviewer = reviewer_id or payload.reviewer_id or "system"
+    reviewed_at = datetime.now(timezone.utc).isoformat()
+    doc_checksum = (payload.document_checksum or "").strip()
+    if not doc_checksum and payload.source_path:
+        try:
+            sp = Path(payload.source_path)
+            if sp.is_file():
+                doc_checksum = hashlib.sha256(sp.read_bytes()).hexdigest()
+        except Exception:
+            doc_checksum = ""
+    if not doc_checksum and payload.extracted_text:
+        doc_checksum = hashlib.sha256(payload.extracted_text.encode("utf-8")).hexdigest()
+
     statements: List[Tuple[str, Dict[str, Any]]] = [
         upsert_plant_statement(payload.plant_id, payload.plant_name, workspace_id=workspace_id)
     ]
+    evidence_statements: List[Tuple[str, Dict[str, Any]]] = []
 
     included_entities = [
         e for e in payload.entities if _is_approved_for_commit(e.include, e.approval_status, e.confidence, True)
@@ -400,6 +419,79 @@ def confirm_ingestion(
                 document_version=effective_version,
             )
         )
+        evidence_statements.extend(
+            upsert_evidence_statements(
+                workspace_id=workspace_id,
+                target_type="node",
+                target_id=ent.id,
+                target_label=f"{ent.id} ({ent.name})",
+                source_document_id=payload.document_id,
+                source_document=payload.filename,
+                document_version=payload.document_version,
+                page_number=ent.page,
+                extracted_text=ent.evidence or ent.description or f"{ent.id} extracted from {payload.filename}",
+                bbox=ent.bbox,
+                extraction_method=ent.extraction_method or "document_extraction",
+                extraction_confidence=ent.confidence_score,
+                confidence_label=ent.confidence,
+                verification_status="verified",
+                reviewer_id=effective_reviewer,
+                reviewed_at=reviewed_at,
+                document_checksum=doc_checksum,
+            )
+        )
+
+    # Also record rejected or conflicting entity evidence claims without inserting rejected entities as verified
+    for ent in payload.entities:
+        if ent.approval_status == "rejected":
+            evidence_statements.extend(
+                upsert_evidence_statements(
+                    workspace_id=workspace_id,
+                    target_type="node",
+                    target_id=merge_map.get(ent.id, ent.id),
+                    target_label=f"{ent.id} ({ent.name})",
+                    source_document_id=payload.document_id,
+                    source_document=payload.filename,
+                    document_version=payload.document_version,
+                    page_number=ent.page,
+                    extracted_text=ent.evidence or ent.description or f"Rejected extraction for {ent.id}",
+                    bbox=ent.bbox,
+                    extraction_method=ent.extraction_method or "document_extraction",
+                    extraction_confidence=ent.confidence_score,
+                    confidence_label=ent.confidence,
+                    verification_status="rejected",
+                    reviewer_id=effective_reviewer,
+                    reviewed_at=reviewed_at,
+                    document_checksum=doc_checksum,
+                )
+            )
+
+    for conf in payload.conflicts:
+        conf_status = "conflicting"
+        if conf.resolution == "accept_incoming":
+            conf_status = "verified"
+        elif conf.resolution == "keep_existing":
+            conf_status = "superseded"
+        evidence_statements.extend(
+            upsert_evidence_statements(
+                workspace_id=workspace_id,
+                target_type="node",
+                target_id=conf.equipment_id,
+                target_label=f"{conf.equipment_id}.{conf.spec_key}",
+                source_document_id=payload.document_id,
+                source_document=conf.incoming_source or payload.filename,
+                document_version=conf.incoming_version,
+                page_number=conf.incoming_page,
+                extracted_text=conf.evidence or f"{conf.spec_key}: {conf.existing_value} -> {conf.incoming_value}",
+                extraction_method="conflict_detector",
+                extraction_confidence=0.8,
+                confidence_label="medium",
+                verification_status=conf_status,
+                reviewer_id=effective_reviewer if conf.resolution != "pending" else "",
+                reviewed_at=reviewed_at if conf.resolution != "pending" else "",
+                document_checksum=doc_checksum,
+            )
+        )
 
     statements.extend(spec_statements)
 
@@ -409,6 +501,7 @@ def confirm_ingestion(
 
     valid_rels = [r for r in included_rels if r.source in known_eq_ids and r.target in known_eq_ids]
     for rel in valid_rels:
+        edge_key = f"{rel.source}->{rel.type.strip().upper().replace(' ', '_')}->{rel.target}->{rel.line_tag or ''}"
         statements.extend(
             upsert_relationship_statements(
                 source_id=rel.source,
@@ -425,6 +518,61 @@ def confirm_ingestion(
                 bbox=rel.bbox,
                 extraction_method=rel.extraction_method,
                 review_status="approved",
+            )
+        )
+        evidence_statements.extend(
+            upsert_evidence_statements(
+                workspace_id=workspace_id,
+                target_type="relationship",
+                target_id=edge_key,
+                target_label=f"{rel.source} -> {rel.type} -> {rel.target}",
+                source_document_id=payload.document_id,
+                source_document=payload.filename,
+                document_version=payload.document_version,
+                page_number=rel.page,
+                extracted_text=rel.evidence or f"{rel.source} {rel.type} {rel.target}",
+                bbox=rel.bbox,
+                extraction_method=rel.extraction_method or "relationship_extraction",
+                extraction_confidence=rel.confidence_score,
+                confidence_label=rel.confidence,
+                verification_status="verified" if rel.verified else "unverified",
+                reviewer_id=effective_reviewer,
+                reviewed_at=reviewed_at,
+                document_checksum=doc_checksum,
+            )
+        )
+
+    # Preserve non-approved (rejected / unverified) relationship provenance claims without creating unapproved production edges
+    valid_edge_keys = {
+        f"{r.source}->{r.type.strip().upper().replace(' ', '_')}->{r.target}->{r.line_tag or ''}"
+        for r in valid_rels
+    }
+    for rel in payload.relationships:
+        src_r = merge_map.get(rel.source, rel.source)
+        dst_r = merge_map.get(rel.target, rel.target)
+        ek = f"{src_r}->{rel.type.strip().upper().replace(' ', '_')}->{dst_r}->{rel.line_tag or ''}"
+        if ek in valid_edge_keys:
+            continue
+        ev_status = "rejected" if rel.approval_status == "rejected" else "unverified"
+        evidence_statements.extend(
+            upsert_evidence_statements(
+                workspace_id=workspace_id,
+                target_type="relationship",
+                target_id=ek,
+                target_label=f"{src_r} -> {rel.type} -> {dst_r}",
+                source_document_id=payload.document_id,
+                source_document=payload.filename,
+                document_version=payload.document_version,
+                page_number=rel.page,
+                extracted_text=rel.evidence or f"Unverified/rejected link {src_r} {rel.type} {dst_r}",
+                bbox=rel.bbox,
+                extraction_method=rel.extraction_method or "relationship_extraction",
+                extraction_confidence=rel.confidence_score,
+                confidence_label=rel.confidence,
+                verification_status=ev_status,
+                reviewer_id=effective_reviewer if ev_status == "rejected" else "",
+                reviewed_at=reviewed_at if ev_status == "rejected" else "",
+                document_checksum=doc_checksum,
             )
         )
 
@@ -463,6 +611,7 @@ def confirm_ingestion(
             workspace_id=workspace_id,
             processing_status="ingested",
             document_version=payload.document_version,
+            document_checksum=doc_checksum,
         )
     )
 
@@ -553,6 +702,7 @@ def confirm_ingestion(
             )
         )
 
+    statements.extend(evidence_statements)
     tx = client.execute_write_batch(statements)
     return IngestionConfirmResponse(
         status="ingested",

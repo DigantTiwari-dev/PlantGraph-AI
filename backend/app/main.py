@@ -6,7 +6,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.api.auth_routes import auth_router
+from app.api.auth_routes import auth_router, workspace_router
 from app.api.routes import router as api_router
 from app.config import settings
 from app.database.relate_client import RelateDatabaseError, relate_client
@@ -67,6 +67,7 @@ app.add_middleware(
 )
 
 app.include_router(auth_router)
+app.include_router(workspace_router)
 app.include_router(api_router)
 
 

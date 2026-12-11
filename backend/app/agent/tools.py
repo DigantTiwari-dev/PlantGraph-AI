@@ -391,9 +391,16 @@ def impact_analysis_traversal(
     client: RelateClient = relate_client,
     workspace_id: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Trace directed upstream and downstream dependencies in Relate for industrial failure impact analysis."""
+    """Trace directed upstream and downstream dependencies in Relate with cycle checks & verified vs inferred separation."""
     if not client.store_exists():
-        return {"tool": "impact_analysis_traversal", "cypher": "", "upstream": [], "downstream": []}
+        return {
+            "tool": "impact_analysis_traversal",
+            "cypher": "",
+            "params": {},
+            "upstream": [],
+            "downstream": [],
+            "impact_report": {},
+        }
 
     hops = max(1, min(int(max_hops), 5))
     start_props = "{id: $id, workspace_id: $workspace_id}" if workspace_id else "{id: $id}"
@@ -408,35 +415,142 @@ def impact_analysis_traversal(
     RETURN other.id AS equipment_id, other.name AS name, other.equipment_type AS equipment_type,
            length(p) AS hop_distance,
            [n IN nodes(p) | n.id] AS path_node_ids,
-           [r IN rels | {{type: type(r), edge_key: r.edge_key, line_tag: r.line_tag, verified: coalesce(r.verified, true), source_document: r.source_document}}] AS path_rels
+           [r IN rels | {{type: type(r), edge_key: r.edge_key, line_tag: r.line_tag, evidence: r.evidence, confidence: coalesce(r.confidence, 'verified'), verified: coalesce(r.verified, true), source_document: r.source_document, page: r.page}}] AS path_rels
     ORDER BY hop_distance ASC, equipment_id ASC
+    LIMIT 100
     """
     upstream_cypher = f"""
-    MATCH p = (other:Equipment)-[rels:FEEDS|DISCHARGES_TO|CONNECTED_TO*1..{hops}]->(start:Equipment {start_props})
+    MATCH p = (other:Equipment)-[rels:FEEDS|DISCHARGES_TO|CONNECTED_TO|INSTALLED_IN*1..{hops}]->(start:Equipment {start_props})
     WHERE other.id <> start.id {ws_other}
     RETURN other.id AS equipment_id, other.name AS name, other.equipment_type AS equipment_type,
            length(p) AS hop_distance,
            [n IN nodes(p) | n.id] AS path_node_ids,
-           [r IN rels | {{type: type(r), edge_key: r.edge_key, line_tag: r.line_tag, verified: coalesce(r.verified, true), source_document: r.source_document}}] AS path_rels
+           [r IN rels | {{type: type(r), edge_key: r.edge_key, line_tag: r.line_tag, evidence: r.evidence, confidence: coalesce(r.confidence, 'verified'), verified: coalesce(r.verified, true), source_document: r.source_document, page: r.page}}] AS path_rels
     ORDER BY hop_distance ASC, equipment_id ASC
+    LIMIT 100
     """
     down_rows = client.execute_read(downstream_cypher, params)
     up_rows = client.execute_read(upstream_cypher, params)
 
-    def dedup(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    def dedup_cycle_free(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         seen: Dict[str, Dict[str, Any]] = {}
         for r in rows:
+            pnodes = r.get("path_node_ids") or []
+            # Skip paths containing cycles (repeated node IDs)
+            if len(pnodes) != len(set(pnodes)):
+                continue
             eid = r["equipment_id"]
             if eid not in seen:
                 seen[eid] = r
         return list(seen.values())
 
+    clean_down = dedup_cycle_free(down_rows)
+    clean_up = dedup_cycle_free(up_rows)
+
+    verified_relationships: List[Dict[str, Any]] = []
+    unverified_connections: List[Dict[str, Any]] = []
+    connected_pipelines: List[str] = []
+    seen_edges = set()
+
+    for direction, rows_dir in (("downstream", clean_down), ("upstream", clean_up)):
+        for row in rows_dir:
+            pnodes = row.get("path_node_ids") or []
+            prels = row.get("path_rels") or []
+            for idx, pr in enumerate(prels):
+                src_n = pnodes[idx] if idx < len(pnodes) else ""
+                dst_n = pnodes[idx + 1] if (idx + 1) < len(pnodes) else ""
+                ek = pr.get("edge_key") or f"{src_n}->{pr.get('type')}->{dst_n}"
+                if pr.get("line_tag") and pr["line_tag"] not in connected_pipelines:
+                    connected_pipelines.append(pr["line_tag"])
+                if ek in seen_edges:
+                    continue
+                seen_edges.add(ek)
+                edge_info = {
+                    "edge_key": ek,
+                    "source": src_n,
+                    "target": dst_n,
+                    "rel_type": pr.get("type"),
+                    "direction": direction,
+                    "line_tag": pr.get("line_tag"),
+                    "source_document": pr.get("source_document"),
+                    "page": pr.get("page"),
+                    "evidence": pr.get("evidence") or "",
+                    "verified": bool(pr.get("verified", True)),
+                    "confidence": pr.get("confidence", "verified"),
+                }
+                if edge_info["verified"] and edge_info["confidence"] != "uncertain" and (edge_info["source_document"] or edge_info["evidence"]):
+                    verified_relationships.append(edge_info)
+                else:
+                    unverified_connections.append(edge_info)
+
+    affected_eq_ids = list(
+        dict.fromkeys(
+            [equipment_id]
+            + [r["equipment_id"] for r in clean_down]
+            + [r["equipment_id"] for r in clean_up]
+        )
+    )
+    maint_res = maintenance_lookup(equipment_ids=affected_eq_ids, client=client, workspace_id=workspace_id)
+    hazop_res = hazop_lookup(equipment_ids=affected_eq_ids, client=client, workspace_id=workspace_id)
+    safety_res = safety_lookup(equipment_ids=affected_eq_ids, client=client, workspace_id=workspace_id)
+    docs_res = document_retrieval(equipment_id=equipment_id, client=client, workspace_id=workspace_id)
+
+    inferred_impacts: List[Dict[str, str]] = []
+    for row in clean_down:
+        inferred_impacts.append(
+            {
+                "equipment_id": row["equipment_id"],
+                "direction": "downstream",
+                "hop_distance": str(row.get("hop_distance", 1)),
+                "potential_effect": (
+                    f"Potential downstream flow/process interruption at {row['equipment_id']} ({row.get('name', '')}) "
+                    f"via path {' -> '.join(row.get('path_node_ids') or [])}. "
+                    "(Inferred from graph topology; verify physical bypasses/valves before confirming failure.)"
+                ),
+            }
+        )
+    for row in clean_up:
+        inferred_impacts.append(
+            {
+                "equipment_id": row["equipment_id"],
+                "direction": "upstream",
+                "hop_distance": str(row.get("hop_distance", 1)),
+                "potential_effect": (
+                    f"Potential upstream backpressure or suction loss affecting {row['equipment_id']} ({row.get('name', '')}) "
+                    f"via path {' -> '.join(row.get('path_node_ids') or [])}. "
+                    "(Inferred from graph topology; verify isolating valves.)"
+                ),
+            }
+        )
+
+    impact_report = {
+        "anchor_equipment_id": equipment_id,
+        "max_depth": hops,
+        "verified_relationships": verified_relationships,
+        "documented_dependencies": {
+            "pipelines": connected_pipelines,
+            "open_maintenance": [
+                m for m in (maint_res.get("results") or []) if str(m.get("status", "")).lower() == "open"
+            ],
+            "all_maintenance": maint_res.get("results") or [],
+            "hazop_items": hazop_res.get("results") or [],
+            "safety_notes": safety_res.get("results") or [],
+            "supporting_documents": [
+                {"id": d.get("id"), "filename": d.get("filename"), "type": d.get("document_type")}
+                for d in (docs_res.get("results") or [])
+            ],
+        },
+        "inferred_potential_impacts": inferred_impacts,
+        "unknown_or_unverified_connections": unverified_connections,
+    }
+
     return {
         "tool": "impact_analysis_traversal",
         "cypher": downstream_cypher.strip(),
         "params": params,
-        "downstream": dedup(down_rows),
-        "upstream": dedup(up_rows),
+        "downstream": clean_down,
+        "upstream": clean_up,
+        "impact_report": impact_report,
     }
 
 
@@ -704,4 +818,130 @@ def graph_statistics_summary(
         "tool": "graph_statistics_summary",
         "cypher": queries["equipment"],
         "counts": counts,
+    }
+
+
+def telemetry_lookup(
+    equipment_id: Optional[str] = None,
+    metric: Optional[str] = None,
+    limit: int = 30,
+    workspace_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Retrieve real-time and historical time-series telemetry summaries for authorized equipment."""
+    from app.telemetry.service import telemetry_service
+
+    ws = workspace_id or "default"
+    data = telemetry_service.query_equipment_telemetry(
+        workspace_id=ws,
+        equipment_id=equipment_id,
+        metric=metric,
+        limit=limit,
+    )
+    return {
+        "tool": "telemetry_lookup",
+        "workspace_id": ws,
+        **data,
+    }
+
+
+def telemetry_alerts_lookup(
+    equipment_id: Optional[str] = None,
+    status: Optional[str] = None,
+    severity: Optional[str] = None,
+    workspace_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Retrieve active/historical rule-based, statistical, and stale-feed telemetry alerts."""
+    from app.telemetry.service import telemetry_service
+
+    ws = workspace_id or "default"
+    alerts = telemetry_service.list_alerts(
+        workspace_id=ws,
+        equipment_id=equipment_id,
+        status=status,
+        severity=severity,
+        limit=50,
+    )
+    return {
+        "tool": "telemetry_alerts_lookup",
+        "workspace_id": ws,
+        "alerts": alerts,
+    }
+
+
+def evidence_lookup(
+    target_id: Optional[str] = None,
+    target_type: Optional[str] = None,
+    verification_status: Optional[str] = None,
+    client: RelateClient = relate_client,
+    workspace_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Retrieve explicit node and relationship :Evidence provenance records from Relate."""
+    if not client.store_exists():
+        return {"tool": "evidence_lookup", "cypher": "", "params": {}, "results": []}
+
+    clauses: List[str] = []
+    params: Dict[str, Any] = {}
+    if workspace_id:
+        clauses.append("ev.workspace_id = $workspace_id")
+        params["workspace_id"] = workspace_id
+    if target_id:
+        clauses.append("ev.target_id CONTAINS $target_id")
+        params["target_id"] = target_id
+    if target_type:
+        clauses.append("ev.target_type = $target_type")
+        params["target_type"] = target_type
+    if verification_status:
+        clauses.append("ev.verification_status = $verification_status")
+        params["verification_status"] = verification_status
+
+    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    cypher = f"""
+    MATCH (ev:Evidence)
+    {where_sql}
+    RETURN ev.id AS evidence_id, ev.target_type AS target_type, ev.target_id AS target_id,
+           ev.source_document AS source_document, ev.document_version AS document_version,
+           ev.page_number AS page_number, ev.extracted_text AS extracted_text,
+           ev.verification_status AS verification_status, ev.reviewer_id AS reviewer_id
+    ORDER BY ev.created_at DESC
+    LIMIT 50
+    """
+    rows = client.execute_read(cypher, params)
+    return {
+        "tool": "evidence_lookup",
+        "cypher": cypher.strip(),
+        "params": params,
+        "results": rows,
+    }
+
+
+def knowledge_gap_lookup(
+    workspace_id: Optional[str] = None,
+    client: RelateClient = relate_client,
+) -> Dict[str, Any]:
+    """Run live Relate + queue knowledge gap and integrity health scan."""
+    from app.services.knowledge_health import compute_knowledge_health
+
+    ws = workspace_id or "PLANT-01"
+    health = compute_knowledge_health(workspace_id=ws, client=client)
+    return {
+        "tool": "knowledge_gap_lookup",
+        "workspace_id": ws,
+        "counts": health.counts,
+        "integrity_metrics": [m.model_dump() for m in health.integrity_metrics],
+    }
+
+
+def conflict_lookup(
+    workspace_id: Optional[str] = None,
+    client: RelateClient = relate_client,
+) -> Dict[str, Any]:
+    """List unresolved specification and evidence contradictions in the workspace."""
+    from app.services.knowledge_health import list_workspace_conflicts
+
+    ws = workspace_id or "PLANT-01"
+    conflicts = list_workspace_conflicts(workspace_id=ws, client=client)
+    return {
+        "tool": "conflict_lookup",
+        "workspace_id": ws,
+        "conflicts": [c.model_dump() for c in conflicts],
     }

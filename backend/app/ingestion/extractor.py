@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import io
 import json
 import logging
@@ -98,50 +99,113 @@ def _extract_drawing_text(file_bytes: bytes, suffix: str) -> str:
     return raw
 
 
-def _extract_pdf_text_and_stats(file_bytes: bytes) -> Tuple[str, bool, List[str], str, int]:
+def _extract_pdf_text_and_stats(
+    file_bytes: bytes,
+) -> Tuple[str, bool, List[str], str, int, Dict[int, List[Dict[str, Any]]]]:
     warnings: List[str] = []
     ocr_used = False
     method = "pymupdf_text"
     doc = pymupdf.open(stream=file_bytes, filetype="pdf")
     pages_text: List[str] = []
-    empty_pages: List[int] = []
+    low_text_pages: List[int] = []
     drawing_count = 0
+    ocr_boxes_by_page: Dict[int, List[Dict[str, Any]]] = {}
+    min_chars = max(1, int(settings.ocr_min_chars_per_page or 25))
+    dpi = max(100, int(settings.ocr_dpi or 200))
+    px_to_pt = 72.0 / float(dpi)
 
     try:
         for idx, page in enumerate(doc, start=1):
             drawing_count += len(page.get_drawings())
             text = page.get_text("text").strip()
+            has_images = bool(page.get_images(full=False))
             if text:
                 pages_text.append(f"--- Page {idx} ---\n{text}")
-            else:
-                empty_pages.append(idx)
+            if len(text) < min_chars and (len(text) == 0 or has_images):
+                low_text_pages.append(idx)
 
-        if empty_pages:
-            tesseract_path = shutil.which("tesseract")
-            if tesseract_path:
-                try:
-                    import pytesseract  # type: ignore
-                    from PIL import Image  # type: ignore
-
-                    for page_num in empty_pages:
-                        page = doc[page_num - 1]
-                        pix = page.get_pixmap(dpi=200)
-                        img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
-                        ocr_text = pytesseract.image_to_string(img).strip()
-                        if ocr_text:
-                            ocr_used = True
-                            method = "pymupdf_text+ocr"
-                            pages_text.append(f"--- Page {page_num} (OCR) ---\n{ocr_text}")
-                except Exception as exc:
-                    warnings.append(f"OCR fallback failed on image pages {empty_pages}: {exc}")
-            else:
+        if low_text_pages:
+            if not settings.enable_ocr:
                 warnings.append(
-                    f"Pages {empty_pages} had no selectable text and tesseract OCR is not installed."
+                    f"Pages {low_text_pages} contain scanned or sparse text (<{min_chars} chars) and ENABLE_OCR is disabled."
                 )
+            else:
+                tesseract_path = (settings.tesseract_cmd or "").strip() or shutil.which("tesseract")
+                if tesseract_path:
+                    try:
+                        import pytesseract  # type: ignore
+                        from PIL import Image  # type: ignore
+
+                        if getattr(pytesseract, "pytesseract", None) is not None:
+                            pytesseract.pytesseract.tesseract_cmd = tesseract_path
+
+                        for page_num in low_text_pages:
+                            page = doc[page_num - 1]
+                            pix = page.get_pixmap(dpi=dpi)
+                            img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
+
+                            page_ocr_boxes: List[Dict[str, Any]] = []
+                            ocr_lines: List[str] = []
+                            if hasattr(pytesseract, "image_to_data") and hasattr(pytesseract, "Output"):
+                                data = pytesseract.image_to_data(img, output_type=pytesseract.Output.DICT)
+                                texts = data.get("text") or []
+                                lefts = data.get("left") or []
+                                tops = data.get("top") or []
+                                widths = data.get("width") or []
+                                heights = data.get("height") or []
+                                confs = data.get("conf") or []
+                                line_buckets: Dict[Tuple[int, int, int], List[str]] = {}
+                                block_nums = data.get("block_num") or [0] * len(texts)
+                                par_nums = data.get("par_num") or [0] * len(texts)
+                                line_nums = data.get("line_num") or [0] * len(texts)
+
+                                for i, tok in enumerate(texts):
+                                    clean_tok = str(tok or "").strip()
+                                    if not clean_tok:
+                                        continue
+                                    x = float(lefts[i]) * px_to_pt if i < len(lefts) else 0.0
+                                    y = float(tops[i]) * px_to_pt if i < len(tops) else 0.0
+                                    w = float(widths[i]) * px_to_pt if i < len(widths) else 0.0
+                                    h = float(heights[i]) * px_to_pt if i < len(heights) else 0.0
+                                    try:
+                                        raw_conf = float(confs[i]) if i < len(confs) else -1.0
+                                    except (TypeError, ValueError):
+                                        raw_conf = -1.0
+                                    norm_conf = round(max(0.0, min(1.0, raw_conf / 100.0)), 2) if raw_conf >= 0 else 0.6
+                                    page_ocr_boxes.append(
+                                        {
+                                            "text": clean_tok,
+                                            "bbox": [round(x, 1), round(y, 1), round(x + w, 1), round(y + h, 1)],
+                                            "confidence": norm_conf,
+                                        }
+                                    )
+                                    lkey = (
+                                        int(block_nums[i]) if i < len(block_nums) else 0,
+                                        int(par_nums[i]) if i < len(par_nums) else 0,
+                                        int(line_nums[i]) if i < len(line_nums) else i,
+                                    )
+                                    line_buckets.setdefault(lkey, []).append(clean_tok)
+                                for _, toks in line_buckets.items():
+                                    ocr_lines.append(" ".join(toks))
+
+                            ocr_text = "\n".join(ocr_lines).strip()
+                            if not ocr_text:
+                                ocr_text = str(pytesseract.image_to_string(img) or "").strip()
+                            if ocr_text:
+                                ocr_used = True
+                                method = "pymupdf_text+ocr"
+                                ocr_boxes_by_page[page_num] = page_ocr_boxes
+                                pages_text.append(f"--- Page {page_num} (OCR) ---\n{ocr_text}")
+                    except Exception as exc:
+                        warnings.append(f"OCR fallback failed on scanned/low-text pages {low_text_pages}: {exc}")
+                else:
+                    warnings.append(
+                        f"Pages {low_text_pages} had sparse/no selectable text (<{min_chars} chars) and Tesseract OCR is not installed; install Tesseract for scanned PDF fallback."
+                    )
     finally:
         doc.close()
 
-    return "\n\n".join(pages_text).strip(), ocr_used, warnings, method, drawing_count
+    return "\n\n".join(pages_text).strip(), ocr_used, warnings, method, drawing_count, ocr_boxes_by_page
 
 
 def _parse_json_content(raw_text: str, filename: str) -> Tuple[
@@ -454,6 +518,7 @@ def _dispatch_text_or_pdf_extractor(
     text: str,
     file_bytes: Optional[bytes],
     is_pdf: bool,
+    ocr_boxes_by_page: Optional[Dict[int, List[Dict[str, Any]]]] = None,
 ) -> Tuple[
     List[ExtractedEntityDraft],
     List[ExtractedRelationshipDraft],
@@ -475,7 +540,11 @@ def _dispatch_text_or_pdf_extractor(
 
     if doc_type == "pid":
         entities, relationships, safety_notes, warnings = extract_pid(
-            filename=filename, text=text, file_bytes=file_bytes, is_pdf=is_pdf
+            filename=filename,
+            text=text,
+            file_bytes=file_bytes,
+            is_pdf=is_pdf,
+            ocr_boxes_by_page=ocr_boxes_by_page,
         )
     elif doc_type == "pfd":
         entities, relationships, safety_notes, warnings = extract_pfd(
@@ -504,7 +573,11 @@ def _dispatch_text_or_pdf_extractor(
     else:
         # Generic engineering document: extract explicit relationships, tags, maintenance blocks & safety
         entities, relationships, safety_notes, warnings = extract_pid(
-            filename=filename, text=text, file_bytes=file_bytes, is_pdf=is_pdf
+            filename=filename,
+            text=text,
+            file_bytes=file_bytes,
+            is_pdf=is_pdf,
+            ocr_boxes_by_page=ocr_boxes_by_page,
         )
         m_ents, maintenance, inspections, _, _ = extract_maintenance_or_inspection(
             filename=filename, text=text, doc_type="maintenance_report", is_pdf=is_pdf
@@ -695,7 +768,7 @@ def extract_document_preview(
     classification = None
 
     if suffix == ".pdf":
-        extracted_text, ocr_used, pdf_warnings, extraction_method, drawing_count = _extract_pdf_text_and_stats(file_bytes)
+        extracted_text, ocr_used, pdf_warnings, extraction_method, drawing_count, ocr_boxes_by_page = _extract_pdf_text_and_stats(file_bytes)
         warnings.extend(pdf_warnings)
         classification = classify_document(
             filename=safe_name,
@@ -719,6 +792,7 @@ def extract_document_preview(
             text=extracted_text,
             file_bytes=file_bytes,
             is_pdf=True,
+            ocr_boxes_by_page=ocr_boxes_by_page,
         )
         warnings.extend(parse_warnings)
         entities, relationships, safety_notes, llm_used = _try_llm_enrich(
@@ -893,6 +967,7 @@ def extract_document_preview(
         processing_status="pending_review",
         workspace_id=workspace_id,
         document_version=document_version,
+        document_checksum=hashlib.sha256(file_bytes).hexdigest(),
         classification=classification,
         warnings=warnings,
         extracted_text_preview=preview_text,

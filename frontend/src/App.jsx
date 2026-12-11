@@ -7,17 +7,24 @@ import IngestionPage from './pages/IngestionPage'
 import BatchReviewPage from './pages/BatchReviewPage'
 import MaintenancePage from './pages/MaintenancePage'
 import RecordsManagerPage from './pages/RecordsManagerPage'
+import TeamPage from './pages/TeamPage'
+import TelemetryPage from './pages/TelemetryPage'
+import KnowledgeHealthPage from './pages/KnowledgeHealthPage'
+import JudgeModePage from './pages/JudgeModePage'
 import AuthPage from './pages/AuthPage'
 import {
   fetchHealth,
   fetchMe,
+  fetchWorkspaces,
   getStoredToken,
   logoutUser,
   setUnauthorizedHandler,
+  switchWorkspace,
 } from './services/api'
 
 export default function App() {
   const [user, setUser] = useState(null)
+  const [workspaces, setWorkspaces] = useState([])
   const [authChecking, setAuthChecking] = useState(true)
   const [activePage, setActivePage] = useState('dashboard')
   const [health, setHealth] = useState(null)
@@ -46,8 +53,12 @@ export default function App() {
         return
       }
       try {
-        const profile = await fetchMe()
+        const [profile, wsList] = await Promise.all([
+          fetchMe(),
+          fetchWorkspaces().catch(() => []),
+        ])
         setUser(profile)
+        setWorkspaces(wsList)
       } catch {
         setUser(null)
       } finally {
@@ -58,6 +69,28 @@ export default function App() {
     initAuth()
     refreshHealth()
   }, [])
+
+  const handleWorkspaceUpdated = async (nextUser) => {
+    setUser(nextUser)
+    setHighlightedNodeIds([])
+    setHighlightedEdgeIds([])
+    try {
+      const wsList = await fetchWorkspaces()
+      setWorkspaces(wsList)
+    } catch {
+      // ignore
+    }
+    refreshHealth()
+  }
+
+  const handleSwitchWorkspaceFromSidebar = async (workspaceId) => {
+    try {
+      const res = await switchWorkspace(workspaceId)
+      await handleWorkspaceUpdated(res.user)
+    } catch {
+      // handled cleanly
+    }
+  }
 
   const handleLogout = async () => {
     await logoutUser()
@@ -96,8 +129,7 @@ export default function App() {
     return (
       <AuthPage
         onAuthenticated={(loggedUser) => {
-          setUser(loggedUser)
-          refreshHealth()
+          handleWorkspaceUpdated(loggedUser)
         }}
       />
     )
@@ -110,9 +142,11 @@ export default function App() {
         onNavigate={setActivePage}
         health={health}
         user={user}
+        workspaces={workspaces}
+        onSwitchWorkspace={handleSwitchWorkspaceFromSidebar}
         onLogout={handleLogout}
       />
-      <main className="flex-1 min-w-0 overflow-y-auto">
+      <main key={user.workspace_id} className="flex-1 min-w-0 overflow-y-auto">
         {activePage === 'dashboard' && (
           <DashboardPage onNavigate={setActivePage} onAskDemo={handleAskDemo} />
         )}
@@ -135,10 +169,20 @@ export default function App() {
         )}
         {activePage === 'ingestion' && <IngestionPage onGraphUpdated={refreshHealth} />}
         {activePage === 'batches' && <BatchReviewPage onGraphUpdated={refreshHealth} />}
+        {activePage === 'telemetry' && <TelemetryPage user={user} />}
         {activePage === 'maintenance' && (
           <MaintenancePage onInspectEquipment={handleInspectEquipment} />
         )}
         {activePage === 'records' && <RecordsManagerPage onGraphUpdated={refreshHealth} />}
+        {activePage === 'team' && (
+          <TeamPage user={user} onWorkspaceChanged={handleWorkspaceUpdated} />
+        )}
+        {activePage === 'knowledge' && (
+          <KnowledgeHealthPage user={user} onInspectEquipment={handleInspectEquipment} />
+        )}
+        {activePage === 'judge' && (
+          <JudgeModePage onInspectInGraph={handleInspectInGraph} />
+        )}
       </main>
     </div>
   )

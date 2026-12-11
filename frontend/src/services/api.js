@@ -380,3 +380,192 @@ export async function resumeBatchJob(batchId) {
 }
 
 export default api
+
+// Edit 8 Part 2 — Multi-User Team Workspaces & RBAC
+export async function fetchWorkspaces() {
+  const { data } = await api.get('/api/workspaces')
+  return data
+}
+
+export async function createTeamWorkspace(name) {
+  const { data } = await api.post('/api/workspaces', { name })
+  setStoredToken(data.access_token)
+  return data
+}
+
+export async function switchWorkspace(workspaceId) {
+  const { data } = await api.post(`/api/workspaces/${encodeURIComponent(workspaceId)}/switch`)
+  setStoredToken(data.access_token)
+  return data
+}
+
+export async function fetchWorkspaceMembers(workspaceId) {
+  const { data } = await api.get(`/api/workspaces/${encodeURIComponent(workspaceId)}/members`)
+  return data
+}
+
+export async function inviteWorkspaceMember(workspaceId, email, role) {
+  const { data } = await api.post(`/api/workspaces/${encodeURIComponent(workspaceId)}/invite`, { email, role })
+  return data
+}
+
+export async function updateWorkspaceMemberRole(workspaceId, userId, role) {
+  const { data } = await api.patch(
+    `/api/workspaces/${encodeURIComponent(workspaceId)}/members/${encodeURIComponent(userId)}`,
+    { role }
+  )
+  return data
+}
+
+export async function removeWorkspaceMember(workspaceId, userId) {
+  const { data } = await api.delete(
+    `/api/workspaces/${encodeURIComponent(workspaceId)}/members/${encodeURIComponent(userId)}`
+  )
+  return data
+}
+
+export async function leaveWorkspace(workspaceId) {
+  const { data } = await api.delete(`/api/workspaces/${encodeURIComponent(workspaceId)}/leave`)
+  return data
+}
+
+export async function transferWorkspaceOwnership(workspaceId, newOwnerUserId) {
+  const { data } = await api.post(
+    `/api/workspaces/${encodeURIComponent(workspaceId)}/transfer-ownership`,
+    { new_owner_user_id: newOwnerUserId }
+  )
+  return data
+}
+
+export async function deleteTeamWorkspace(workspaceId) {
+  const { data } = await api.delete(`/api/workspaces/${encodeURIComponent(workspaceId)}`)
+  return data
+}
+
+// Edit 8 Part 3 — Streaming Telemetry & Anomaly Alerts
+export async function fetchTelemetrySummary(params = {}) {
+  const { data } = await api.get('/api/telemetry/summary', { params })
+  return data
+}
+
+export async function fetchTelemetryConnectors() {
+  const { data } = await api.get('/api/telemetry/connectors')
+  return data
+}
+
+export async function createTelemetryConnector(payload) {
+  const { data } = await api.post('/api/telemetry/connectors', payload)
+  return data
+}
+
+export async function pollTelemetryConnector(connectorId) {
+  const { data } = await api.post(`/api/telemetry/connectors/${encodeURIComponent(connectorId)}/poll`)
+  return data
+}
+
+export async function ingestTelemetryEvent(payload) {
+  const { data } = await api.post('/api/telemetry/events', payload)
+  return data
+}
+
+export async function importTelemetryCsv(file) {
+  const formData = new FormData()
+  formData.append('file', file)
+  const { data } = await api.post('/api/telemetry/import-csv', formData, {
+    headers: { 'Content-Type': 'multipart/form-data' },
+  })
+  return data
+}
+
+export async function fetchTelemetryMappings() {
+  const { data } = await api.get('/api/telemetry/mappings')
+  return data
+}
+
+export async function reviewTelemetryMapping(payload) {
+  const { data } = await api.post('/api/telemetry/mappings/review', payload)
+  return data
+}
+
+export async function fetchTelemetryRules() {
+  const { data } = await api.get('/api/telemetry/rules')
+  return data
+}
+
+export async function createTelemetryRule(payload) {
+  const { data } = await api.post('/api/telemetry/rules', payload)
+  return data
+}
+
+export async function fetchTelemetryAlerts(params = {}) {
+  const { data } = await api.get('/api/telemetry/alerts', { params })
+  return data
+}
+
+export async function acknowledgeTelemetryAlert(alertId, payload) {
+  const { data } = await api.post(
+    `/api/telemetry/alerts/${encodeURIComponent(alertId)}/acknowledge`,
+    payload
+  )
+  return data
+}
+
+// Evidence & Provenance Engine
+export async function fetchEvidence(params = {}) {
+  const { data } = await api.get('/api/evidence', { params })
+  return data
+}
+
+export async function backfillEvidence() {
+  const { data } = await api.post('/api/evidence/backfill')
+  return data
+}
+
+export async function updateEvidenceStatus(evidenceId, payload) {
+  const { data } = await api.post(`/api/evidence/${encodeURIComponent(evidenceId)}/status`, payload)
+  return data
+}
+
+// Impact Intelligence, Knowledge Health & Conflicts
+export async function fetchEquipmentImpact(equipmentId, maxDepth = 3) {
+  const { data } = await api.get(`/api/impact/${encodeURIComponent(equipmentId)}`, {
+    params: { max_depth: maxDepth },
+  })
+  return data
+}
+
+export async function fetchKnowledgeHealth() {
+  const { data } = await api.get('/api/knowledge-health')
+  return data
+}
+
+export async function fetchKnowledgeHealthMetric(metricKey) {
+  const { data } = await api.get(`/api/knowledge-health/metric/${encodeURIComponent(metricKey)}`)
+  return data
+}
+
+export async function fetchConflicts() {
+  const { data } = await api.get('/api/conflicts')
+  return data
+}
+
+export async function resolveConflict(conflictId, payload) {
+  const { data } = await api.post(`/api/conflicts/${encodeURIComponent(conflictId)}/resolve`, payload)
+  return data
+}
+
+// Judge Mode Benchmark Runner
+export async function setupJudgeMode() {
+  const { data } = await api.post('/api/judge/setup')
+  return data
+}
+
+export async function fetchJudgeScenarios() {
+  const { data } = await api.get('/api/judge/scenarios')
+  return data
+}
+
+export async function runJudgeScenario(scenarioId) {
+  const { data } = await api.post(`/api/judge/run/${encodeURIComponent(scenarioId)}`)
+  return data
+}

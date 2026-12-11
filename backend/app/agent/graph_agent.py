@@ -23,28 +23,42 @@ from app.agent.llm_provider import (
 from app.agent.memory import extract_memorable_facts, retrieve_relevant_memories
 from app.agent.tools import (
     compare_document_versions,
+    conflict_lookup,
     document_retrieval,
     equipment_lookup,
+    evidence_lookup,
     graph_statistics_summary,
     hazop_lookup,
     hybrid_document_search,
     impact_analysis_traversal,
     inspection_lookup,
+    knowledge_gap_lookup,
     maintenance_lookup,
     relate_graph_query,
     relationship_traversal,
     safety_lookup,
+    telemetry_alerts_lookup,
+    telemetry_lookup,
 )
 from app.config import settings
-from app.database.graph_store import find_shortest_path, get_full_graph
+from app.database.graph_store import (
+    find_shortest_path,
+    get_full_graph,
+    list_evidence_claims,
+)
 from app.database.relate_client import RelateClient, relate_client
 from app.schemas.models import (
     ActionStageRequest,
     AgentMemoryItem,
     AgentQueryResponse,
     AgentStep,
+    ConfidenceAssessment,
     EvidenceReference,
+    ExecutedQueryItem,
     PendingActionPreview,
+    ReferencedEntityItem,
+    RelationshipDetailItem,
+    SourceDocumentRef,
 )
 from app.services.record_management import (
     compute_impact_for_request,
@@ -75,8 +89,10 @@ class AgentState(TypedDict, total=False):
     question: str
     workspace_id: Optional[str]
     user_id: Optional[str]
+    user_role: Optional[str]
     thread_id: Optional[str]
     messages: List[Dict[str, Any]]
+    conversation_summary: str
     intent: str
     mentioned_tags: List[str]
     mentioned_documents: List[str]
@@ -89,10 +105,12 @@ class AgentState(TypedDict, total=False):
     plan: List[str]
     graph_paths: List[Dict[str, Any]]
     version_comparison: List[Dict[str, Any]]
+    impact_report: Optional[Dict[str, Any]]
     pending_action: Optional[Dict[str, Any]]
     mode: str
     steps: List[Dict[str, Any]]
     cypher_queries: List[str]
+    executed_queries: List[Dict[str, Any]]
     highlighted_node_ids: List[str]
     highlighted_edge_ids: List[str]
     evidence: List[Dict[str, Any]]
@@ -232,6 +250,63 @@ def _understand_intent(state: AgentState) -> AgentState:
     has_insp = any(w in q_lower for w in ("inspection", "inspected", "defect", "ndt", "thickness"))
     has_safety = any(w in q_lower for w in ("safety", "hazard", "ppe", "lockout", "loto", "relief", "isolation", "warning", "max pressure"))
     has_docs = any(w in q_lower for w in ("document", "documents", "mention", "datasheet", "report", "source"))
+    has_telemetry = any(
+        w in q_lower
+        for w in (
+            "telemetry",
+            "current pressure",
+            "current temperature",
+            "current vibration",
+            "current level",
+            "motor current",
+            "sensor",
+            "stale",
+            "anomaly",
+            "anomalies",
+            "alert",
+            "alerts",
+            "live reading",
+            "historical measurements",
+        )
+    )
+    has_gaps = any(
+        w in q_lower
+        for w in (
+            "knowledge gap",
+            "knowledge gaps",
+            "knowledge health",
+            "missing evidence",
+            "missing spec",
+            "missing specifications",
+            "orphaned",
+            "orphan nodes",
+            "integrity",
+            "unverified connection",
+            "incomplete extraction",
+        )
+    )
+    has_conflicts = any(
+        w in q_lower
+        for w in (
+            "conflict",
+            "conflicts",
+            "contradiction",
+            "contradictions",
+            "mismatch",
+            "discrepancy",
+            "discrepancies",
+        )
+    )
+    has_provenance = any(
+        w in q_lower
+        for w in (
+            "provenance",
+            "evidence trace",
+            "traceability",
+            "where does evidence",
+            "supporting evidence for",
+        )
+    )
 
     ungrounded_pronoun = (
         not mentioned_tags
@@ -332,6 +407,12 @@ def _understand_intent(state: AgentState) -> AgentState:
         )
     elif has_compare:
         intent = "compare_versions"
+    elif has_conflicts:
+        intent = "conflicts"
+    elif has_gaps:
+        intent = "knowledge_gaps"
+    elif has_provenance:
+        intent = "evidence_trace"
     elif any(w in q_lower for w in ("path", "route", "between")) and len(mentioned_tags) >= 2:
         intent = "path_between"
     elif mentioned_tags and any(
@@ -351,6 +432,8 @@ def _understand_intent(state: AgentState) -> AgentState:
         intent = "inspection_search"
     elif has_safety:
         intent = "safety_search"
+    elif has_telemetry:
+        intent = "telemetry_query"
     elif has_docs and not any(w in q_lower for w in ("previous equipment", "all equipment")):
         intent = "document_search"
     elif mentioned_tags and has_conn:
@@ -372,12 +455,16 @@ def _understand_intent(state: AgentState) -> AgentState:
         "record_impact_query": ["resolve_target_scope", "analyze_deletion_impact"],
         "record_action_stage": ["resolve_target_scope", "analyze_deletion_impact", "stage_confirmation_token"],
         "compare_versions": ["compare_document_versions", "document_retrieval"],
+        "conflicts": ["conflict_lookup", "document_retrieval"],
+        "knowledge_gaps": ["knowledge_gap_lookup", "graph_statistics_summary"],
+        "evidence_trace": ["evidence_lookup", "equipment_lookup", "document_retrieval"],
         "path_between": ["equipment_lookup", "find_shortest_path"],
         "impact_analysis": ["equipment_lookup", "impact_analysis_traversal", "maintenance_lookup", "hazop_lookup", "safety_lookup", "document_retrieval"],
         "multi_step_investigation": ["equipment_lookup", "relationship_traversal", "maintenance_lookup", "inspection_lookup", "hazop_lookup", "document_retrieval"],
         "hazop_search": ["hazop_lookup", "hybrid_document_search"],
         "inspection_search": ["inspection_lookup"],
         "safety_search": ["safety_lookup", "document_retrieval"],
+        "telemetry_query": ["telemetry_lookup", "telemetry_alerts_lookup"],
         "document_search": ["equipment_lookup", "document_retrieval"],
         "connected_equipment_analysis": ["equipment_lookup", "relationship_traversal", "maintenance_lookup", "document_retrieval"],
         "maintenance_search": ["maintenance_lookup", "relationship_traversal"],
@@ -414,9 +501,11 @@ def _understand_intent(state: AgentState) -> AgentState:
         "plan": plan,
         "graph_paths": [],
         "version_comparison": [],
+        "impact_report": None,
         "pending_action": None,
         "steps": steps,
         "cypher_queries": [],
+        "executed_queries": [],
         "highlighted_node_ids": [],
         "highlighted_edge_ids": [],
         "evidence": [],
@@ -445,11 +534,13 @@ def _run_deterministic_investigation(state: AgentState, client: RelateClient) ->
             "stage": "planned",
         })
     cyphers: List[str] = list(state.get("cypher_queries") or [])
+    executed_queries: List[Dict[str, Any]] = list(state.get("executed_queries") or [])
     node_ids: Set[str] = set()
     edge_ids: Set[str] = set()
     evidence: List[Dict[str, Any]] = []
     graph_paths: List[Dict[str, Any]] = []
     version_comparison: List[Dict[str, Any]] = []
+    impact_report: Optional[Dict[str, Any]] = None
     error_category: Optional[str] = None
     findings: Dict[str, Any] = {"intent": intent}
 
@@ -462,6 +553,8 @@ def _run_deterministic_investigation(state: AgentState, client: RelateClient) ->
         status: str = "succeeded",
         duration_ms: Optional[int] = None,
         error: Optional[str] = None,
+        params: Optional[Dict[str, Any]] = None,
+        row_count: int = 0,
     ) -> None:
         steps.append({
             "step": step_name,
@@ -473,8 +566,17 @@ def _run_deterministic_investigation(state: AgentState, client: RelateClient) ->
             "duration_ms": duration_ms,
             "error": error,
         })
-        if cypher and cypher not in cyphers:
-            cyphers.append(cypher)
+        if cypher:
+            if cypher not in cyphers:
+                cyphers.append(cypher)
+            executed_queries.append({
+                "tool": tool_name,
+                "cypher": cypher,
+                "params": dict(params or ({"workspace_id": ws_id} if ws_id else {})),
+                "row_count": int(row_count),
+                "status": status,
+                "duration_ms": duration_ms,
+            })
 
     if intent == "conversation_greeting":
         steps.append(
@@ -714,6 +816,7 @@ def _run_deterministic_investigation(state: AgentState, client: RelateClient) ->
                 impact["cypher"],
             )
             findings["impact"] = impact
+            impact_report = impact.get("impact_report") or None
             affected_ids = [anchor_id]
             for item in downstream + upstream:
                 cid = item.get("equipment_id")
@@ -826,6 +929,139 @@ def _run_deterministic_investigation(state: AgentState, client: RelateClient) ->
                         "source_document": d["filename"],
                     }
                 )
+
+    elif intent == "telemetry_query":
+        eq_target = tags[0] if tags else None
+        metric_hint = None
+        for mword in ("pressure", "temperature", "vibration", "level", "current", "flow"):
+            if mword in question.lower():
+                metric_hint = "motor_current" if "motor current" in question.lower() else mword
+                break
+        t_res = telemetry_lookup(equipment_id=eq_target, metric=metric_hint, workspace_id=ws_id)
+        add_step(
+            "Telemetry Time-Series Lookup",
+            "telemetry_lookup",
+            f"Retrieved {len(t_res.get('summaries') or [])} telemetry stream summary/summaries for {eq_target or 'workspace'}.",
+            None,
+        )
+        a_res = telemetry_alerts_lookup(equipment_id=eq_target, status="open" if "active" in question.lower() else None, workspace_id=ws_id)
+        add_step(
+            "Telemetry Alert Lookup",
+            "telemetry_alerts_lookup",
+            f"Checked telemetry anomaly & stale-feed alerts ({len(a_res.get('alerts') or [])} alert(s)).",
+            None,
+        )
+        findings["telemetry"] = t_res
+        findings["telemetry_alerts"] = a_res.get("alerts") or []
+        for s in t_res.get("summaries") or []:
+            node_ids.add(s["equipment_id"])
+            evidence.append(
+                {
+                    "type": "telemetry",
+                    "id": f"TEL-{s['equipment_id']}-{s['metric']}",
+                    "title": f"{s['equipment_id']} · {s['metric']} ({s['latest_value']} {s['unit']})",
+                    "detail": (
+                        f"Status: {s['feed_status']} | Latest timestamp: {s['latest_timestamp']} | "
+                        f"Historical min/avg/max: {s['historical_min']}/{s['historical_avg']}/{s['historical_max']} {s['unit']} "
+                        f"({s['sample_count']} samples)"
+                    ),
+                    "source_document": s.get("source_id") or "telemetry_stream",
+                    "equipment_tag": s["equipment_id"],
+                    "property_name": s["metric"],
+                    "value": f"{s['latest_value']} {s['unit']}",
+                    "confidence_tier": "verified_graph",
+                    "verification_status": s["feed_status"],
+                }
+            )
+        for al in findings["telemetry_alerts"]:
+            node_ids.add(al["equipment_id"])
+            evidence.append(
+                {
+                    "type": "telemetry_alert",
+                    "id": al["alert_id"],
+                    "title": f"{al['alert_id']} [{al['severity']} / {al['status']}]",
+                    "detail": al["message"],
+                    "source_document": al.get("source_id") or "telemetry_rules",
+                    "equipment_tag": al["equipment_id"],
+                    "confidence_tier": "verified_graph",
+                    "verification_status": al["status"],
+                }
+            )
+
+    elif intent == "knowledge_gaps":
+        t0 = time.monotonic()
+        gap_res = knowledge_gap_lookup(workspace_id=ws_id, client=client)
+        add_step(
+            "Knowledge Gap & Integrity Scan",
+            "knowledge_gap_lookup",
+            f"Scanned workspace integrity across {gap_res['counts'].get('total_entities', 0)} equipment and {gap_res['counts'].get('total_relationships', 0)} relationship(s).",
+            cypher=None,
+            duration_ms=int((time.monotonic() - t0) * 1000),
+            row_count=len(gap_res.get("integrity_metrics") or []),
+        )
+        findings["knowledge_health"] = gap_res
+
+    elif intent == "conflicts":
+        t0 = time.monotonic()
+        conf_res = conflict_lookup(workspace_id=ws_id, client=client)
+        conflicts_list = conf_res.get("conflicts") or []
+        add_step(
+            "Contradiction & Revision Check",
+            "conflict_lookup",
+            f"Inspected contradictions in Relate ({len(conflicts_list)} record(s)).",
+            cypher=None,
+            duration_ms=int((time.monotonic() - t0) * 1000),
+            row_count=len(conflicts_list),
+        )
+        findings["conflicts"] = conflicts_list
+        for c in conflicts_list:
+            if c.get("equipment_id"):
+                node_ids.add(c["equipment_id"])
+            evidence.append(
+                {
+                    "type": "specification",
+                    "id": c["id"],
+                    "title": f"{c['equipment_id']}.{c['property_name']} ({c['conflict_status']})",
+                    "detail": f"{c['previous_value']} (v{c['previous_version']}) vs {c['new_value']} (v{c['new_version']})",
+                    "source_document": c.get("new_source") or c.get("previous_source"),
+                    "page": c.get("page_number"),
+                    "confidence_tier": "unverified" if c.get("conflict_status") == "unresolved" else "verified_graph",
+                    "verification_status": c.get("verification_status", "pending"),
+                }
+            )
+
+    elif intent == "evidence_trace":
+        t0 = time.monotonic()
+        target_tag = tags[0] if tags else None
+        ev_res = evidence_lookup(target_id=target_tag, workspace_id=ws_id, client=client)
+        ev_rows = ev_res.get("results") or []
+        add_step(
+            "Evidence Provenance Trace",
+            "evidence_lookup",
+            f"Retrieved {len(ev_rows)} (:Evidence) provenance claim(s) from Relate.",
+            cypher=ev_res.get("cypher"),
+            params=ev_res.get("params"),
+            row_count=len(ev_rows),
+            duration_ms=int((time.monotonic() - t0) * 1000),
+        )
+        findings["provenance_records"] = ev_rows
+        for r in ev_rows:
+            if r.get("target_type") == "node" and r.get("target_id"):
+                node_ids.add(r["target_id"])
+            elif r.get("target_type") == "relationship" and r.get("target_id"):
+                edge_ids.add(r["target_id"])
+            evidence.append(
+                {
+                    "type": "relationship" if r.get("target_type") == "relationship" else "equipment",
+                    "id": r["evidence_id"],
+                    "title": f"{r['target_id']} [{r.get('verification_status', 'verified')}]",
+                    "detail": r.get("extracted_text") or "",
+                    "source_document": r.get("source_document"),
+                    "page": r.get("page_number") or None,
+                    "confidence_tier": "verified_graph" if r.get("verification_status") == "verified" else "unverified",
+                    "verification_status": r.get("verification_status", "verified"),
+                }
+            )
 
     elif intent == "hazop_search":
         haz = hazop_lookup(
@@ -1315,7 +1551,24 @@ def _run_deterministic_investigation(state: AgentState, client: RelateClient) ->
     ):
         has_any_data = any(
             bool(findings.get(k))
-            for k in ("equipment", "maintenance", "hazop", "inspections", "connections", "connected", "paths", "comparisons", "documents", "document_chunks", "pumps")
+            for k in (
+                "equipment",
+                "maintenance",
+                "hazop",
+                "inspections",
+                "connections",
+                "connected",
+                "paths",
+                "comparisons",
+                "documents",
+                "document_chunks",
+                "pumps",
+                "telemetry",
+                "telemetry_alerts",
+                "knowledge_health",
+                "conflicts",
+                "provenance_records",
+            )
         )
         if not has_any_data:
             error_category = "no_records_found"
@@ -1323,11 +1576,13 @@ def _run_deterministic_investigation(state: AgentState, client: RelateClient) ->
     return {
         "steps": steps,
         "cypher_queries": cyphers,
+        "executed_queries": executed_queries,
         "highlighted_node_ids": sorted(node_ids),
         "highlighted_edge_ids": sorted(edge_ids),
         "evidence": evidence,
         "graph_paths": graph_paths,
         "version_comparison": version_comparison,
+        "impact_report": impact_report,
         "error_category": error_category,
         "findings": findings,
     }
@@ -1368,6 +1623,35 @@ def _compose_deterministic_answer(state: AgentState) -> str:
             "- **Document Version Comparison**: Compare datasheet revisions (`Changed`, `Added`, `Removed`, `Conflicting`) cleanly without overwriting historical values.\n"
             "- **Failure Impact & Safe Record Governance**: Analyze failure blast radius across connected systems and safely preview impact before archiving or deleting records."
         )
+
+    if intent == "telemetry_query":
+        t_data = findings.get("telemetry") or {}
+        summaries = t_data.get("summaries") or []
+        alerts = findings.get("telemetry_alerts") or []
+        if not summaries and not alerts:
+            target_desc = f" for **{tags[0]}**" if tags else ""
+            return (
+                f"No verified telemetry readings or active anomaly alerts were found{target_desc} in this workspace. "
+                "Ingest sensor readings or import a CSV telemetry log in the **Telemetry** view first."
+            )
+        lines = ["### Equipment Telemetry & Anomaly Summary"]
+        if summaries:
+            lines.append("")
+            lines.append("| Equipment | Metric | Latest Reading | Status | Timestamp (UTC) | Historical (Min / Avg / Max) | Source |")
+            lines.append("|---|---|---|---|---|---|---|")
+            for s in summaries:
+                lines.append(
+                    f"| `{s['equipment_id']}` | `{s['metric']}` | **{s['latest_value']} {s['unit']}** | `{s['feed_status']}` | "
+                    f"`{s['latest_timestamp']}` | {s['historical_min']} / {s['historical_avg']} / {s['historical_max']} {s['unit']} | `{s.get('source_id') or 'telemetry'}` |"
+                )
+        if alerts:
+            lines.append("")
+            lines.append(f"**Telemetry Alerts ({len(alerts)}):**")
+            for al in alerts[:10]:
+                lines.append(
+                    f"- **{al['alert_id']}** (`{al['equipment_id']}`, **{al['severity']}**, status=`{al['status']}`, type=`{al['detection_type']}`): {al['message']}"
+                )
+        return "\n".join(lines)
 
     if intent == "clarification_needed":
         return findings.get("clarification_question") or "Could you clarify which equipment or document you are referring to?"
@@ -1604,14 +1888,75 @@ def _compose_deterministic_answer(state: AgentState) -> str:
                     f"- Safety Note **{s['safety_id']}** ({s.get('equipment_id')}): [{s['severity']}] {s['requirement']} "
                     f"(Source: `{s.get('source_document')}`)."
                 )
+        lines.append("\n**3. Inferred Potential Operational Impacts (Not Confirmed Failures):**")
+        ir = impact.get("impact_report") or {}
+        inferred = ir.get("inferred_potential_impacts") or []
+        unverified_edges = ir.get("unknown_or_unverified_connections") or []
+        if inferred:
+            for item in inferred:
+                lines.append(f"- **{item['equipment_id']}** ({item['direction']}, {item['hop_distance']} hop): {item['potential_effect']}")
+        else:
+            lines.append("- No downstream/upstream propagation targets found.")
+
+        lines.append("\n**4. Unknown or Unverified Connections:**")
+        if unverified_edges:
+            for ue in unverified_edges:
+                lines.append(f"- `{ue['source']} -[{ue['rel_type']}]-> {ue['target']}` (unverified / lacking confirmed evidence)")
+        else:
+            lines.append("- None detected on traversed hops (all traversed connections carry verified status).")
+
         if docs:
             lines.append(
-                "\n**3. Supporting Source Documents:** " + ", ".join(f"`{d['filename']}`" for d in docs)
+                "\n**5. Supporting Source Documents:** " + ", ".join(f"`{d['filename']}`" for d in docs)
             )
         lines.append(
             "\n*Engineering Caution: Verified connections reflect approved Relate graph topology; "
-            "actual failure propagation and safeguard adequacy must be confirmed by a qualified process engineer.*"
+            "graph dependency alone does not prove operational failure—confirm valves, bypasses, and safeguards with an engineer.*"
         )
+        return "\n".join(lines)
+
+    if intent == "knowledge_gaps":
+        kh = findings.get("knowledge_health") or {}
+        counts = kh.get("counts") or {}
+        metrics = kh.get("integrity_metrics") or []
+        lines = [
+            "### Workspace Knowledge Health & Gap Summary",
+            f"- Total Equipment: **{counts.get('total_entities', 0)}** | Total Process Relationships: **{counts.get('total_relationships', 0)}**",
+            f"- Verified Relationships: **{counts.get('verified_relationships', 0)}** | Relationships Missing Evidence: **{counts.get('relationships_missing_evidence', 0)}**",
+            f"- Equipment Without Specs: **{counts.get('equipment_without_specifications', 0)}** | Orphaned Nodes: **{counts.get('orphaned_nodes', 0)}**",
+            f"- Unresolved Conflicts: **{counts.get('unresolved_conflicts', 0)}** | Unresolved Reviews: **{counts.get('unresolved_review_items', 0)}**",
+        ]
+        if metrics:
+            lines.append("\n**Calculated Integrity Metrics:**")
+            for m in metrics:
+                lines.append(f"- **{m['label']}**: **{m['value_pct']}%** (`{m['numerator']}/{m['denominator']}`) — {m['formula']}")
+        return "\n".join(lines)
+
+    if intent == "conflicts":
+        confs = findings.get("conflicts") or []
+        if not confs:
+            return "No conflicting specifications or contradictory evidence claims were found in your Relate workspace."
+        lines = [f"Found **{len(confs)}** specification or evidence conflict record(s):"]
+        for c in confs:
+            lines.append(
+                f"- **{c['equipment_id']}.{c['property_name']}**: `{c['previous_value']}` (`{c['previous_source']}`, v{c['previous_version']}) "
+                f"vs `{c['new_value']}` (`{c['new_source']}`, v{c['new_version']}) — Status: **{c['conflict_status']}**"
+            )
+        lines.append("\n*Note: Contradictions are never resolved automatically. Review in Knowledge Health → Contradictions.*")
+        return "\n".join(lines)
+
+    if intent == "evidence_trace":
+        evs = findings.get("provenance_records") or []
+        if not evs:
+            return "No explicit `(:Evidence)` provenance claims matched that query in your Relate workspace yet."
+        lines = [f"Found **{len(evs)}** `(:Evidence)` provenance claim(s) in Relate:"]
+        for r in evs[:15]:
+            pg = f", p.{r['page_number']}" if r.get("page_number") else ""
+            lines.append(
+                f"- **{r['target_id']}** ({r['target_type']}, `{r.get('verification_status', 'verified')}`): "
+                f"{r.get('extracted_text') or 'Verified extract'} "
+                f"(Source: `{r.get('source_document')}` v{r.get('document_version', 1)}{pg})"
+            )
         return "\n".join(lines)
 
     if intent == "hazop_search":
@@ -1759,15 +2104,30 @@ def _run_llm_agent_investigation(state: AgentState, client: RelateClient) -> Opt
     ws_id = state.get("workspace_id")
     collected_steps: List[Dict[str, Any]] = list(state.get("steps") or [])
     collected_cyphers: List[str] = []
+    collected_executed_queries: List[Dict[str, Any]] = []
+    llm_impact_report: Dict[str, Any] = {}
     node_ids: Set[str] = set()
     edge_ids: Set[str] = set()
     evidence: List[Dict[str, Any]] = []
+
+    def _record_llm_query(tool_name: str, res: Dict[str, Any], row_count: int) -> None:
+        cyp = res.get("cypher")
+        if cyp:
+            collected_executed_queries.append({
+                "tool": tool_name,
+                "cypher": cyp,
+                "params": dict(res.get("params") or ({"workspace_id": ws_id} if ws_id else {})),
+                "row_count": int(row_count),
+                "status": "succeeded",
+                "duration_ms": None,
+            })
 
     @tool
     def lc_equipment_lookup(query: str) -> str:
         """Find plant equipment by ID, name, or type in the Relate graph database."""
         res = equipment_lookup(query, client, workspace_id=ws_id)
         collected_cyphers.append(res["cypher"])
+        _record_llm_query("equipment_lookup", res, len(res["results"]))
         collected_steps.append({
             "step": "Equipment Lookup",
             "tool": "equipment_lookup",
@@ -1783,6 +2143,7 @@ def _run_llm_agent_investigation(state: AgentState, client: RelateClient) -> Opt
         """Traverse connected equipment from equipment_id up to max_hops in Relate."""
         res = relationship_traversal(equipment_id, max_hops=max_hops, target_type=target_type, client=client, workspace_id=ws_id)
         collected_cyphers.append(res["cypher"])
+        _record_llm_query("relationship_traversal", res, len(res["results"]))
         collected_steps.append({
             "step": "Relationship Traversal",
             "tool": "relationship_traversal",
@@ -2028,6 +2389,88 @@ def _run_llm_agent_investigation(state: AgentState, client: RelateClient) -> Opt
         })
         return json.dumps(res["results"])
 
+    @tool
+    def lc_telemetry_lookup(equipment_id: Optional[str] = None, metric: Optional[str] = None) -> str:
+        """Retrieve latest & historical equipment telemetry readings, timestamps, units, and stale status."""
+        res = telemetry_lookup(equipment_id=equipment_id, metric=metric, workspace_id=ws_id)
+        collected_steps.append({
+            "step": "Telemetry Lookup",
+            "tool": "telemetry_lookup",
+            "summary": f"Retrieved {len(res.get('summaries') or [])} telemetry summary stream(s).",
+            "cypher": None,
+        })
+        for s in res.get("summaries") or []:
+            node_ids.add(s["equipment_id"])
+            evidence.append({
+                "type": "telemetry",
+                "id": f"TEL-{s['equipment_id']}-{s['metric']}",
+                "title": f"{s['equipment_id']} · {s['metric']} ({s['latest_value']} {s['unit']})",
+                "detail": f"Status: {s['feed_status']} | Timestamp: {s['latest_timestamp']}",
+                "source_document": s.get("source_id") or "telemetry_stream",
+            })
+        return json.dumps(res)
+
+    @tool
+    def lc_telemetry_alerts_lookup(equipment_id: Optional[str] = None, status: Optional[str] = None) -> str:
+        """Retrieve rule-based, statistical, and stale-feed telemetry anomaly alerts."""
+        res = telemetry_alerts_lookup(equipment_id=equipment_id, status=status, workspace_id=ws_id)
+        collected_steps.append({
+            "step": "Telemetry Alerts Lookup",
+            "tool": "telemetry_alerts_lookup",
+            "summary": f"Retrieved {len(res.get('alerts') or [])} telemetry alert(s).",
+            "cypher": None,
+        })
+        for al in res.get("alerts") or []:
+            node_ids.add(al["equipment_id"])
+        return json.dumps(res)
+
+    @tool
+    def lc_knowledge_gap_lookup() -> str:
+        """Run a live Relate + queue knowledge gap and integrity health scan."""
+        res = knowledge_gap_lookup(workspace_id=ws_id, client=client)
+        collected_steps.append({
+            "step": "Knowledge Gap & Integrity Scan",
+            "tool": "knowledge_gap_lookup",
+            "summary": f"Evaluated {len(res.get('integrity_metrics') or [])} workspace integrity metric(s).",
+            "cypher": None,
+        })
+        return json.dumps(res)
+
+    @tool
+    def lc_conflict_lookup() -> str:
+        """Retrieve contradictory specification versions or conflicting evidence claims requiring review."""
+        res = conflict_lookup(workspace_id=ws_id, client=client)
+        collected_steps.append({
+            "step": "Contradiction & Revision Check",
+            "tool": "conflict_lookup",
+            "summary": f"Checked workspace contradictions ({len(res.get('conflicts') or [])} found).",
+            "cypher": None,
+        })
+        for c in res.get("conflicts") or []:
+            if c.get("equipment_id"):
+                node_ids.add(c["equipment_id"])
+        return json.dumps(res)
+
+    @tool
+    def lc_evidence_lookup(target_id: Optional[str] = None, verification_status: Optional[str] = None) -> str:
+        """Trace node and relationship :Evidence provenance records in Relate."""
+        res = evidence_lookup(target_id=target_id, verification_status=verification_status, workspace_id=ws_id, client=client)
+        if res.get("cypher"):
+            collected_cyphers.append(res["cypher"])
+            _record_llm_query("evidence_lookup", res, len(res.get("results") or []))
+        collected_steps.append({
+            "step": "Evidence Provenance Trace",
+            "tool": "evidence_lookup",
+            "summary": f"Retrieved {len(res.get('results') or [])} (:Evidence) provenance claim(s).",
+            "cypher": res.get("cypher"),
+        })
+        for ev in res.get("results") or []:
+            if ev.get("target_type") == "node" and ev.get("target_id"):
+                node_ids.add(ev["target_id"])
+            elif ev.get("target_type") == "relationship" and ev.get("target_id"):
+                edge_ids.add(ev["target_id"])
+        return json.dumps(res)
+
     tools = [
         lc_equipment_lookup,
         lc_relationship_traversal,
@@ -2040,6 +2483,11 @@ def _run_llm_agent_investigation(state: AgentState, client: RelateClient) -> Opt
         lc_hybrid_document_search,
         lc_compare_document_versions,
         lc_graph_statistics,
+        lc_telemetry_lookup,
+        lc_telemetry_alerts_lookup,
+        lc_knowledge_gap_lookup,
+        lc_conflict_lookup,
+        lc_evidence_lookup,
         lc_relate_graph_query,
     ]
     tool_map = {t.name: t for t in tools}
@@ -2050,6 +2498,10 @@ def _run_llm_agent_investigation(state: AgentState, client: RelateClient) -> Opt
         mem_lines = [f"- [{m['category']}] {m['summary']}" for m in recalled[:4]]
         mem_context = "\n\nPrior engineering memories recalled for this workspace:\n" + "\n".join(mem_lines)
 
+    sum_ctx = ""
+    if (state.get("conversation_summary") or "").strip():
+        sum_ctx = f"\n\nPrior thread context summary (remembered conversation state, not verified graph facts):\n{state['conversation_summary']}"
+
     system_prompt = (
         "You are PlantGraph AI, an industrial engineering graph investigator backed by Relate. "
         "Always query Relate tools before answering. Never invent equipment, relationships, HAZOP safeguards, or maintenance records. "
@@ -2058,6 +2510,7 @@ def _run_llm_agent_investigation(state: AgentState, client: RelateClient) -> Opt
         "If information is missing from the graph, explicitly say what is missing. "
         "Cite exact record IDs, severity, status, page numbers, and source documents."
         + mem_context
+        + sum_ctx
     )
 
     if isinstance(llm, GeminiLangGraphClient):
@@ -2115,6 +2568,7 @@ def _run_llm_agent_investigation(state: AgentState, client: RelateClient) -> Opt
         "mode": mode_label,
         "steps": collected_steps,
         "cypher_queries": list(dict.fromkeys(collected_cyphers)),
+        "executed_queries": collected_executed_queries,
         "highlighted_node_ids": sorted(node_ids),
         "highlighted_edge_ids": sorted(edge_ids),
         "evidence": evidence,
@@ -2281,6 +2735,28 @@ def build_plantgraph_agent(
                 }
 
             # cur_intent == "record_action_stage": stage action for explicit confirmation; NEVER auto-delete!
+            role_val = (state.get("user_role") or "admin").lower()
+            if role_val != "admin":
+                return {
+                    "mode": "deterministic_fallback",
+                    "error_category": "authorization_failure",
+                    "steps": [
+                        {
+                            "step": "RBAC Authorization Check",
+                            "tool": "rbac_guard",
+                            "summary": f"Blocked destructive/archive staging: role '{role_val}' lacks admin permission.",
+                            "cypher": None,
+                            "status": "failed",
+                            "stage": "executed",
+                            "error": f"Role '{role_val}' cannot delete or archive workspace records.",
+                        }
+                    ],
+                    "answer": (
+                        f"Permission denied: your current workspace role (`{role_val}`) cannot archive or delete records. "
+                        "Ask a workspace **Admin** to perform record mutations."
+                    ),
+                    "recalled_memories": [],
+                }
             try:
                 staged = stage_record_action(
                     req=ActionStageRequest(category=cat, target_ids=t_ids, scope=scope, action_type=act_type),
@@ -2480,11 +2956,37 @@ def build_plantgraph_agent(
             }
         )
 
+        # Rolling conversation summary stored separately from verified Relate facts
+        seen_tags: List[str] = []
+        seen_docs: List[str] = []
+        recent_topics: List[str] = []
+        for msg in messages:
+            for t in msg.get("mentioned_tags") or []:
+                if t not in seen_tags:
+                    seen_tags.append(t)
+            for d in msg.get("mentioned_documents") or []:
+                if d not in seen_docs:
+                    seen_docs.append(d)
+            if msg.get("role") == "user" and msg.get("content"):
+                recent_topics.append(str(msg["content"]).strip()[:70])
+        turn_count = max(1, len(messages) // 2)
+        summary_parts = [f"{turn_count} turn(s)"]
+        if seen_tags:
+            summary_parts.append(f"Tags discussed: {', '.join(seen_tags[:8])}")
+        if seen_docs:
+            summary_parts.append(f"Docs referenced: {', '.join(seen_docs[:6])}")
+        if len(recent_topics) > 1:
+            summary_parts.append(f"Recent focus: {' -> '.join(recent_topics[-3:])}")
+        conv_summary = " | ".join(summary_parts)
+
         return {
             "evidence": deduped_evidence,
             "steps": steps,
             "answer": answer,
             "messages": messages,
+            "conversation_summary": conv_summary,
+            "executed_queries": state.get("executed_queries") or [],
+            "impact_report": state.get("impact_report"),
             "graph_paths": state.get("graph_paths") or [],
             "version_comparison": state.get("version_comparison") or [],
             "error_category": state.get("error_category"),
@@ -2510,6 +3012,7 @@ def run_agent_query(
     client: RelateClient = relate_client,
     workspace_id: Optional[str] = None,
     user_id: Optional[str] = None,
+    user_role: str = "admin",
     thread_id: Optional[str] = None,
     checkpointer: Optional[PersistentSQLiteSaver] = None,
 ) -> AgentQueryResponse:
@@ -2532,6 +3035,7 @@ def run_agent_query(
         "question": question,
         "workspace_id": workspace_id,
         "user_id": user_id,
+        "user_role": user_role,
         "thread_id": active_thread_id,
     }
     result = app.invoke(initial_state, config=invoke_config) if invoke_config else app.invoke(initial_state)
@@ -2570,12 +3074,151 @@ def run_agent_query(
         else:
             raise
     msg_list = result.get("messages") or []
+    executed_query_items: List[ExecutedQueryItem] = []
+    raw_eq_queries = result.get("executed_queries") or []
+    if raw_eq_queries:
+        for eqq in raw_eq_queries:
+            executed_query_items.append(
+                ExecutedQueryItem(
+                    tool=str(eqq.get("tool") or "relate_graph_query"),
+                    cypher=str(eqq.get("cypher") or ""),
+                    params=dict(eqq.get("params") or {}),
+                    row_count=int(eqq.get("row_count") or 0),
+                    status=str(eqq.get("status") or "succeeded"),
+                    duration_ms=eqq.get("duration_ms"),
+                )
+            )
+    else:
+        for cyp in result.get("cypher_queries") or []:
+            executed_query_items.append(
+                ExecutedQueryItem(
+                    tool="relate_graph_query",
+                    cypher=str(cyp),
+                    params={"workspace_id": workspace_id} if workspace_id else {},
+                )
+            )
+
+    highlighted_nids = set(result.get("highlighted_node_ids") or [])
+    highlighted_eids = set(result.get("highlighted_edge_ids") or [])
+    referenced_entities: List[ReferencedEntityItem] = []
+    relationship_details: List[RelationshipDetailItem] = []
+    evidence_claim_map: Dict[str, int] = {}
+    if workspace_id and client.store_exists():
+        try:
+            for evc in list_evidence_claims(workspace_id=workspace_id, target_type="relationship", client=client):
+                evidence_claim_map[evc.target_id] = evidence_claim_map.get(evc.target_id, 0) + 1
+        except Exception:
+            pass
+
+    if graph_context is not None:
+        for gn in graph_context.nodes:
+            if gn.id in highlighted_nids and gn.node_category == "Equipment":
+                props = gn.properties or {}
+                referenced_entities.append(
+                    ReferencedEntityItem(
+                        id=gn.id,
+                        name=gn.label or gn.id,
+                        equipment_type=gn.equipment_type or "Equipment",
+                        status=str(props.get("status") or "Operational"),
+                        verification_status=str(props.get("review_status") or "verified"),
+                        source_document=props.get("source_document") or None,
+                    )
+                )
+        for ge in graph_context.edges:
+            if ge.id in highlighted_eids or (ge.source in highlighted_nids and ge.target in highlighted_nids):
+                ep = ge.properties or {}
+                if ep.get("edge_key") or ge.type in {"FEEDS", "DISCHARGES_TO", "CONNECTED_TO", "INSTALLED_IN", "MEASURED_BY", "CONTROLLED_BY"}:
+                    ek = str(ep.get("edge_key") or ge.id)
+                    is_ver = bool(ep.get("verified", True)) and str(ep.get("confidence", "verified")) != "uncertain"
+                    relationship_details.append(
+                        RelationshipDetailItem(
+                            edge_key=ek,
+                            source=ge.source,
+                            target=ge.target,
+                            rel_type=ge.type,
+                            line_tag=ep.get("line_tag") or None,
+                            evidence=str(ep.get("evidence") or ""),
+                            source_document=ep.get("source_document") or None,
+                            page=int(ep["page"]) if ep.get("page") else None,
+                            verification_status="verified" if is_ver else "unverified",
+                            confidence=str(ep.get("confidence") or "verified"),
+                            evidence_count=max(evidence_claim_map.get(ek, 0), 1 if ep.get("evidence") else 0),
+                        )
+                    )
+
+    source_docs_map: Dict[str, SourceDocumentRef] = {}
+    page_refs_set: Set[int] = set()
+    verified_cnt = 0
+    unverified_cnt = 0
+    conflicting_cnt = 0
+    uncertainty_notes: List[str] = []
+    for ev in result.get("evidence") or []:
+        st = str(ev.get("verification_status") or "verified")
+        if st in ("verified", "approved"):
+            verified_cnt += 1
+        elif st == "conflicting":
+            conflicting_cnt += 1
+        else:
+            unverified_cnt += 1
+        pg = ev.get("page")
+        if isinstance(pg, int) and pg > 0:
+            page_refs_set.add(pg)
+        sdoc = (ev.get("source_document") or "").strip()
+        if sdoc:
+            if sdoc not in source_docs_map:
+                source_docs_map[sdoc] = SourceDocumentRef(
+                    filename=sdoc,
+                    pages=[pg] if isinstance(pg, int) and pg > 0 else [],
+                    verification_status=st,
+                )
+            elif isinstance(pg, int) and pg > 0 and pg not in source_docs_map[sdoc].pages:
+                source_docs_map[sdoc].pages.append(pg)
+    for rd in relationship_details:
+        if rd.page and rd.page > 0:
+            page_refs_set.add(rd.page)
+        if rd.verification_status != "verified":
+            unverified_cnt += 1
+            uncertainty_notes.append(f"Connection `{rd.source} -[{rd.rel_type}]-> {rd.target}` is `{rd.verification_status}`.")
+        if rd.source_document and rd.source_document not in source_docs_map:
+            source_docs_map[rd.source_document] = SourceDocumentRef(
+                filename=rd.source_document,
+                pages=[rd.page] if rd.page and rd.page > 0 else [],
+                verification_status=rd.verification_status,
+            )
+
+    missing_info: List[str] = []
+    if result.get("error_category") == "no_records_found":
+        missing_info.append("No matching equipment or relationship records were found in the active Relate workspace.")
+    if result.get("intent") not in ("conversation_greeting", "conversation_capabilities") and not source_docs_map:
+        missing_info.append("No linked source document citations were present on retrieved items.")
+    if result.get("needs_clarification"):
+        uncertainty_notes.append("User reference is ambiguous or ungrounded; clarification requested.")
+    if result.get("impact_report"):
+        ir = result["impact_report"]
+        for uc in ir.get("unknown_or_unverified_connections") or []:
+            uncertainty_notes.append(f"Unverified impact link `{uc.get('source')} -> {uc.get('target')}` excluded from verified conclusions.")
+
+    if verified_cnt == 0 and unverified_cnt == 0 and result.get("intent") not in ("conversation_greeting", "conversation_capabilities"):
+        overall_conf = "no_data" if result.get("error_category") == "no_records_found" else "partial_evidence"
+    elif unverified_cnt > 0 or conflicting_cnt > 0:
+        overall_conf = "uncertain" if verified_cnt == 0 else "partial_evidence"
+    else:
+        overall_conf = "verified"
+
+    confidence_obj = ConfidenceAssessment(
+        overall_status=overall_conf,
+        verified_facts_count=verified_cnt,
+        unverified_count=unverified_cnt,
+        conflicting_count=conflicting_cnt,
+        uncertainty_notes=list(dict.fromkeys(uncertainty_notes)),
+    )
 
     return AgentQueryResponse(
         question=question,
         answer=final_answer,
         thread_id=active_thread_id,
         conversation_turns=max(1, len(msg_list) // 2),
+        conversation_summary=str(result.get("conversation_summary") or ""),
         mode=result.get("mode", "deterministic_fallback"),
         needs_clarification=bool(result.get("needs_clarification")),
         error_category=result.get("error_category"),
@@ -2585,6 +3228,14 @@ def run_agent_query(
         pending_action=PendingActionPreview(**result["pending_action"]) if result.get("pending_action") else None,
         steps=[AgentStep(**s) for s in (result.get("steps") or [])],
         cypher_queries=result.get("cypher_queries") or [],
+        executed_queries=executed_query_items,
+        referenced_entities=referenced_entities,
+        relationship_details=relationship_details,
+        source_documents=list(source_docs_map.values()),
+        page_references=sorted(page_refs_set),
+        confidence=confidence_obj,
+        missing_information=missing_info,
+        impact_report=result.get("impact_report"),
         highlighted_node_ids=result.get("highlighted_node_ids") or [],
         highlighted_edge_ids=result.get("highlighted_edge_ids") or [],
         evidence=[EvidenceReference(**e) for e in (result.get("evidence") or [])],

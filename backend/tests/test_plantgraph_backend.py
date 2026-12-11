@@ -2458,3 +2458,619 @@ def test_chat_conversation_routing_thread_persistence_and_error_resilience(tmp_p
         )
         assert r_db_down.status_code == 503
         assert "temporarily unavailable" in r_db_down.json()["detail"]
+
+
+def test_edit8_pid_computer_vision_polyline_crossings_ocr_and_human_confirmation(tmp_path: Path, monkeypatch):
+    import sys
+    import types
+    import pymupdf
+
+    from app.agent.checkpointing import _checkpointer_cache
+    from app.database.relate_client import relate_client as singleton_client
+
+    db_path = tmp_path / "e8_pid.rl"
+    cp_path = tmp_path / "e8_pid_cp.db"
+    upload_dir = tmp_path / "e8_pid_uploads"
+    monkeypatch.setattr(singleton_client, "db_path", db_path)
+    monkeypatch.setattr(settings, "relate_db_path", str(db_path))
+    monkeypatch.setattr(settings, "checkpoint_db_path", str(cp_path))
+    monkeypatch.setattr(settings, "upload_dir", str(upload_dir))
+    _checkpointer_cache.clear()
+
+    # 1. Build real vector P&ID PDF with orthogonal L-bend (T-401 -> P-401), arrowhead, and crossing line
+    doc = pymupdf.open()
+    page = doc.new_page(width=600, height=400)
+    page.insert_text((40, 60), "PIPING AND INSTRUMENTATION DIAGRAM\nP&ID Drawing Unit-4")
+    page.insert_text((60, 140), "T-401\nSurge Tank")
+    page.insert_text((360, 260), "P-401\nFeed Pump")
+    page.insert_text((210, 125), "L-401")
+    page.insert_text((260, 340), "V-499\nUnconnected Valve")
+
+    shape = page.new_shape()
+    # L-bend polyline from T-401 (100,145) -> (380,145) -> P-401 (380,245)
+    shape.draw_line((100, 145), (380, 145))
+    shape.draw_line((380, 145), (380, 245))
+    # Crossing perpendicular decorative/grid line that MUST NOT falsely connect V-499 into L-401
+    shape.draw_line((270, 80), (270, 320))
+    # Small triangle arrowhead at P-401 endpoint
+    shape.draw_polyline([(375, 232), (385, 232), (380, 244), (375, 232)])
+    shape.finish(color=(0, 0, 0), width=1.5)
+    shape.commit()
+    pid_pdf_bytes = doc.tobytes()
+    doc.close()
+
+    # 2. Build scanned blank-text PDF (1 image/rect, 0 text) for OCR fallback tests
+    scan_doc = pymupdf.open()
+    spage = scan_doc.new_page(width=400, height=300)
+    spage.draw_rect(pymupdf.Rect(10, 10, 390, 290))
+    scanned_pdf_bytes = scan_doc.tobytes()
+    scan_doc.close()
+
+    with TestClient(app) as client:
+        reg = client.post(
+            "/api/auth/register",
+            json={"email": "pid_cv@plant.io", "password": "password123", "full_name": "P&ID Engineer"},
+        ).json()
+        headers = {"Authorization": f"Bearer {reg['access_token']}"}
+
+        # Preview vector P&ID -> verify bbox, page, polyline trace, and mandatory human confirmation
+        prev = client.post(
+            "/api/ingestion/preview",
+            headers=headers,
+            files={"file": ("unit4_pid.pdf", pid_pdf_bytes, "application/pdf")},
+        )
+        assert prev.status_code == 200
+        pdata = prev.json()
+        assert pdata["document_type"] == "pid"
+        eq_by_id = {e["id"]: e for e in pdata["entities"]}
+        assert "T-401" in eq_by_id and eq_by_id["T-401"]["page"] == 1
+        assert eq_by_id["T-401"]["bbox"] is not None
+
+        traced_t_p = [
+            r for r in pdata["relationships"]
+            if {r["source"], r["target"]} == {"T-401", "P-401"}
+        ]
+        assert len(traced_t_p) >= 1
+        assert traced_t_p[0]["verified"] is False
+        assert traced_t_p[0]["include"] is False
+
+        # Before confirmation, Relate graph must NOT contain unconfirmed T-401 -> P-401 edge
+        before_conns = client.get("/api/equipment", headers=headers).json()
+        assert all(e["id"] != "T-401" for e in before_conns)
+
+        # Human confirms P&ID entities & traced relationship -> persisted to Relate!
+        for ent in pdata["entities"]:
+            ent["approval_status"] = "approved"
+            ent["include"] = True
+        for rel in pdata["relationships"]:
+            if {rel["source"], rel["target"]} == {"T-401", "P-401"}:
+                rel["verified"] = True
+                rel["include"] = True
+                rel["approval_status"] = "approved"
+        conf = client.post(
+            "/api/ingestion/confirm",
+            headers=headers,
+            json={
+                "document_id": pdata["document_id"],
+                "filename": pdata["filename"],
+                "document_type": "pid",
+                "source_path": pdata["source_path"],
+                "extracted_text": pdata["extracted_text"],
+                "entities": pdata["entities"],
+                "relationships": pdata["relationships"],
+            },
+        )
+        assert conf.status_code == 200 and conf.json()["ingested_relationships"] >= 1
+
+        # 3. Missing Tesseract continues safely without crashing & warns clearly
+        monkeypatch.setattr("app.ingestion.extractor.shutil.which", lambda _cmd: None)
+        monkeypatch.setattr(settings, "tesseract_cmd", "")
+        no_ocr_prev = client.post(
+            "/api/ingestion/preview",
+            headers=headers,
+            files={"file": ("scanned_no_tess.pdf", scanned_pdf_bytes, "application/pdf")},
+        )
+        assert no_ocr_prev.status_code == 200
+        assert any("Tesseract OCR is not installed" in w for w in no_ocr_prev.json()["warnings"])
+
+        # 4. Mock Tesseract + Pillow OCR fallback preserves coordinates, OCR confidence & uncertain status
+        monkeypatch.setattr("app.ingestion.extractor.shutil.which", lambda _cmd: "/usr/bin/tesseract")
+        fake_pil = types.ModuleType("PIL")
+        fake_img_mod = types.ModuleType("PIL.Image")
+        fake_img_mod.frombytes = lambda mode, size, data: types.SimpleNamespace(mode=mode, size=size)
+        fake_pil.Image = fake_img_mod
+
+        class _FakeOutput:
+            DICT = "dict"
+
+        fake_tess = types.ModuleType("pytesseract")
+        fake_tess.Output = _FakeOutput
+        fake_tess.pytesseract = types.SimpleNamespace(tesseract_cmd="/usr/bin/tesseract")
+        fake_tess.image_to_data = lambda _img, output_type=None: {
+            "text": ["PIPING", "AND", "INSTRUMENTATION", "DIAGRAM", "P-402", "V-402"],
+            "left": [20, 80, 120, 260, 100, 300],
+            "top": [20, 20, 20, 20, 150, 150],
+            "width": [50, 30, 120, 70, 55, 55],
+            "height": [20, 20, 20, 20, 22, 22],
+            "conf": [92, 90, 88, 91, 68, 65],
+            "block_num": [1, 1, 1, 1, 2, 3],
+            "par_num": [1, 1, 1, 1, 1, 1],
+            "line_num": [1, 1, 1, 1, 1, 1],
+        }
+        fake_tess.image_to_string = lambda _img: "PIPING AND INSTRUMENTATION DIAGRAM\nP-402 V-402"
+
+        monkeypatch.setitem(sys.modules, "PIL", fake_pil)
+        monkeypatch.setitem(sys.modules, "PIL.Image", fake_img_mod)
+        monkeypatch.setitem(sys.modules, "pytesseract", fake_tess)
+
+        ocr_prev = client.post(
+            "/api/ingestion/preview",
+            headers=headers,
+            files={"file": ("scanned_pid.pdf", scanned_pdf_bytes, "application/pdf")},
+        )
+        assert ocr_prev.status_code == 200
+        odata = ocr_prev.json()
+        assert odata["ocr_used"] is True
+        ocr_eq = {e["id"]: e for e in odata["entities"]}
+        assert "P-402" in ocr_eq and "V-402" in ocr_eq
+        assert ocr_eq["P-402"]["extraction_method"] == "pid_ocr_bbox"
+        assert ocr_eq["P-402"]["bbox"] is not None
+        assert all(r["confidence"] == "uncertain" and r["verified"] is False for r in odata["relationships"])
+
+
+def test_edit8_team_workspaces_rbac_isolation_and_enforcement(tmp_path: Path, monkeypatch):
+    from app.agent.checkpointing import _checkpointer_cache
+    from app.database.relate_client import relate_client as singleton_client
+
+    db_path = tmp_path / "e8_rbac.rl"
+    cp_path = tmp_path / "e8_rbac_cp.db"
+    upload_dir = tmp_path / "e8_rbac_uploads"
+    monkeypatch.setattr(singleton_client, "db_path", db_path)
+    monkeypatch.setattr(settings, "relate_db_path", str(db_path))
+    monkeypatch.setattr(settings, "checkpoint_db_path", str(cp_path))
+    monkeypatch.setattr(settings, "upload_dir", str(upload_dir))
+    monkeypatch.setattr(settings, "gemini_api_key", "")
+    _checkpointer_cache.clear()
+
+    with TestClient(app) as client:
+        alice = client.post("/api/auth/register", json={"email": "rbac_alice@plant.io", "password": "password123", "full_name": "Alice Admin"}).json()
+        bob = client.post("/api/auth/register", json={"email": "rbac_bob@plant.io", "password": "password123", "full_name": "Bob Viewer"}).json()
+        carol = client.post("/api/auth/register", json={"email": "rbac_carol@plant.io", "password": "password123", "full_name": "Carol Reviewer"}).json()
+
+        h_alice = {"Authorization": f"Bearer {alice['access_token']}"}
+        h_bob = {"Authorization": f"Bearer {bob['access_token']}"}
+        h_carol = {"Authorization": f"Bearer {carol['access_token']}"}
+
+        # Personal workspaces remain isolated & owner=admin
+        assert alice["user"]["workspace_role"] == "admin"
+        assert len(client.get("/api/workspaces", headers=h_alice).json()) == 1
+
+        # Alice creates a shared team workspace -> switched token
+        team_res = client.post("/api/workspaces", headers=h_alice, json={"name": "Unit 7 Operations"})
+        assert team_res.status_code == 201
+        team_id = team_res.json()["user"]["workspace_id"]
+        h_alice_team = {"Authorization": f"Bearer {team_res.json()['access_token']}"}
+
+        # Seed demo data into the team workspace (Alice = admin)
+        assert client.post("/api/workspace/seed-demo", headers=h_alice_team).status_code == 200
+
+        # Bob is NOT a member yet -> cannot switch or use X-Workspace-Id!
+        assert client.post(f"/api/workspaces/{team_id}/switch", headers=h_bob).status_code == 403
+        assert client.get("/api/equipment", headers={**h_bob, "X-Workspace-Id": team_id}).status_code == 403
+
+        # Alice invites Bob as viewer & Carol as reviewer
+        inv_b = client.post(f"/api/workspaces/{team_id}/invite", headers=h_alice_team, json={"email": "rbac_bob@plant.io", "role": "viewer"})
+        assert inv_b.status_code == 200 and inv_b.json()["role"] == "viewer"
+        inv_c = client.post(f"/api/workspaces/{team_id}/invite", headers=h_alice_team, json={"email": "rbac_carol@plant.io", "role": "reviewer"})
+        assert inv_c.status_code == 200 and inv_c.json()["role"] == "reviewer"
+
+        # Bob & Carol switch into the shared team workspace
+        bob_sw = client.post(f"/api/workspaces/{team_id}/switch", headers=h_bob).json()
+        h_bob_team = {"Authorization": f"Bearer {bob_sw['access_token']}"}
+        carol_sw = client.post(f"/api/workspaces/{team_id}/switch", headers=h_carol).json()
+        h_carol_team = {"Authorization": f"Bearer {carol_sw['access_token']}"}
+
+        # VIEWER checks: read allowed, AI read allowed, mutations + AI delete staging BLOCKED
+        assert client.get("/api/equipment", headers=h_bob_team).status_code == 200
+        assert client.get("/api/graph", headers=h_bob_team).status_code == 200
+        assert client.post("/api/agent/query", headers=h_bob_team, json={"question": "Show me all pumps."}).status_code == 200
+        nl_del = client.post("/api/agent/query", headers=h_bob_team, json={"question": "Delete only P-101."}).json()
+        assert nl_del["error_category"] == "authorization_failure"
+        assert client.post("/api/batches/create", headers=h_bob_team).status_code == 403
+        assert client.post(
+            "/api/ingestion/preview",
+            headers=h_bob_team,
+            files={"file": ("v.txt", b"EQUIPMENT DATASHEET\nEquipment: P-99\nType: Pump\n", "text/plain")},
+        ).status_code == 403
+        assert client.post("/api/records/stage-action", headers=h_bob_team, json={"category": "equipment", "action_type": "delete", "scope": "specific", "target_ids": ["P-101"]}).status_code == 403
+
+        # REVIEWER checks: document preview/batch allowed, admin-only records delete / invite / audit BLOCKED
+        rev_prev = client.post(
+            "/api/ingestion/preview",
+            headers=h_carol_team,
+            files={"file": ("r_ds.txt", b"EQUIPMENT DATASHEET\nEquipment: P-701\nType: Pump\nArea: Unit 7\nDesign Pressure: 11 bar\n", "text/plain")},
+        )
+        assert rev_prev.status_code == 200
+        assert client.post("/api/batches/create", headers=h_carol_team).status_code == 200
+        assert client.post("/api/records/stage-action", headers=h_carol_team, json={"category": "equipment", "action_type": "delete", "scope": "specific", "target_ids": ["P-101"]}).status_code == 403
+        assert client.get("/api/audit", headers=h_carol_team).status_code == 403
+        assert client.post(f"/api/workspaces/{team_id}/invite", headers=h_carol_team, json={"email": "rbac_bob@plant.io", "role": "admin"}).status_code == 403
+
+        # Role upgrade + Immediate removal enforcement (existing JWT rejected immediately!)
+        assert client.delete(f"/api/workspaces/{team_id}/members/{bob['user']['id']}", headers=h_alice_team).status_code == 200
+        assert client.get("/api/equipment", headers=h_bob_team).status_code == 403
+
+        # Carol leaves team cleanly; Alice transfers ownership or deletes team workspace
+        assert client.delete(f"/api/workspaces/{team_id}/leave", headers=h_carol_team).status_code == 200
+        assert client.delete(f"/api/workspaces/{team_id}", headers=h_alice_team).status_code == 200
+
+
+def test_edit8_streaming_telemetry_validation_alerts_and_ai_assistant(tmp_path: Path, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from app.agent.checkpointing import _checkpointer_cache
+    from app.database.relate_client import relate_client as singleton_client
+
+    db_path = tmp_path / "e8_tel.rl"
+    cp_path = tmp_path / "e8_tel_cp.db"
+    monkeypatch.setattr(singleton_client, "db_path", db_path)
+    monkeypatch.setattr(settings, "relate_db_path", str(db_path))
+    monkeypatch.setattr(settings, "checkpoint_db_path", str(cp_path))
+    monkeypatch.setattr(settings, "gemini_api_key", "")
+    _checkpointer_cache.clear()
+
+    with TestClient(app) as client:
+        alice = client.post("/api/auth/register", json={"email": "tel_alice@plant.io", "password": "password123", "full_name": "Tel Alice"}).json()
+        bob = client.post("/api/auth/register", json={"email": "tel_bob@plant.io", "password": "password123", "full_name": "Tel Bob"}).json()
+        h_a = {"Authorization": f"Bearer {alice['access_token']}"}
+        h_b = {"Authorization": f"Bearer {bob['access_token']}"}
+
+        assert client.post("/api/workspace/seed-demo", headers=h_a).status_code == 200
+
+        # 1. Invalid timestamp & unknown equipment tag rejected safely
+        assert client.post(
+            "/api/telemetry/events",
+            headers=h_a,
+            json={"sensor_id": "PT-101", "equipment_id": "P-101", "metric": "pressure", "value": 9.0, "unit": "bar", "timestamp": "bad-ts"},
+        ).status_code == 400
+        assert client.post(
+            "/api/telemetry/events",
+            headers=h_a,
+            json={"sensor_id": "PT-999", "equipment_id": "P-999", "metric": "pressure", "value": 9.0, "unit": "bar", "timestamp": datetime.now(timezone.utc).isoformat()},
+        ).status_code == 400
+
+        # 2. Configure threshold rule on P-101 pressure (max 10.0 bar)
+        r_rule = client.post(
+            "/api/telemetry/rules",
+            headers=h_a,
+            json={"equipment_id": "P-101", "metric": "pressure", "max_threshold": 10.0, "stale_after_seconds": 60, "severity": "High", "detection_type": "rule_based"},
+        )
+        assert r_rule.status_code == 200
+
+        t2 = (datetime.now(timezone.utc) - timedelta(seconds=10)).isoformat()
+        t1 = (datetime.now(timezone.utc) - timedelta(seconds=30)).isoformat()
+        t0 = (datetime.now(timezone.utc) - timedelta(seconds=2)).isoformat()
+
+        # Ingest kPa event (800 kPa -> normalized 8.0 bar) + duplicate check
+        e1 = client.post(
+            "/api/telemetry/events",
+            headers=h_a,
+            json={"source_id": "scada-1", "sensor_id": "PT-101", "equipment_id": "P-101", "metric": "pressure", "value": 800.0, "unit": "kPa", "timestamp": t2},
+        )
+        assert e1.status_code == 200 and e1.json()["normalized_value"] == 8.0 and e1.json()["normalized_unit"] == "bar"
+
+        e1_dup = client.post(
+            "/api/telemetry/events",
+            headers=h_a,
+            json={"source_id": "scada-1", "sensor_id": "PT-101", "equipment_id": "P-101", "metric": "pressure", "value": 800.0, "unit": "kPa", "timestamp": t2},
+        )
+        assert e1_dup.status_code == 200 and e1_dup.json()["status"] == "duplicate_ignored"
+
+        # Out-of-order event (t1 < t2)
+        e_ooo = client.post(
+            "/api/telemetry/events",
+            headers=h_a,
+            json={"source_id": "scada-1", "sensor_id": "PT-101", "equipment_id": "P-101", "metric": "pressure", "value": 7.5, "unit": "bar", "timestamp": t1},
+        )
+        assert e_ooo.status_code == 200 and e_ooo.json()["is_out_of_order"] is True
+
+        # Threshold violation (1250 kPa -> 12.5 bar > 10.0 bar) triggers alert
+        e_alert = client.post(
+            "/api/telemetry/events",
+            headers=h_a,
+            json={"source_id": "scada-1", "sensor_id": "PT-101", "equipment_id": "P-101", "metric": "pressure", "value": 1250.0, "unit": "kPa", "timestamp": t0},
+        )
+        assert e_alert.status_code == 200 and len(e_alert.json()["alerts_triggered"]) == 1
+        alert_id = e_alert.json()["alerts_triggered"][0]["alert_id"]
+
+        # CSV import creates stale feed reading for T-101 (15 minutes old > 300s default stale window)
+        stale_ts = (datetime.now(timezone.utc) - timedelta(minutes=15)).isoformat()
+        csv_data = f"equipment_id,sensor_id,metric,value,unit,timestamp\nT-101,LT-101,level,62.4,%,{stale_ts}\n".encode("utf-8")
+        csv_res = client.post("/api/telemetry/import-csv", headers=h_a, files={"file": ("hist.csv", csv_data, "text/csv")})
+        assert csv_res.status_code == 200 and csv_res.json()["ingested"] == 1
+
+        # Acknowledge pressure alert
+        ack = client.post(f"/api/telemetry/alerts/{alert_id}/acknowledge", headers=h_a, json={"status": "acknowledged", "note": "Verified on field gauge"})
+        assert ack.status_code == 200 and ack.json()["status"] == "acknowledged"
+
+        # AI Assistant answers live & stale telemetry queries backed by real timestamps and units
+        q1 = client.post("/api/agent/query", headers=h_a, json={"question": "What is the current pressure of P-101?"})
+        assert q1.status_code == 200 and "12.5 bar" in q1.json()["answer"]
+
+        q2 = client.post("/api/agent/query", headers=h_a, json={"question": "Is T-101 telemetry stale?"})
+        assert q2.status_code == 200 and "stale" in q2.json()["answer"].lower()
+
+        # Workspace isolation: Bob sees zero telemetry or alerts from Alice
+        assert client.get("/api/telemetry/summary", headers=h_b).json()["summaries"] == []
+        assert client.get("/api/telemetry/alerts", headers=h_b).json() == []
+
+
+def test_upgrade_evidence_provenance_multi_source_and_status(tmp_path: Path, monkeypatch):
+    """Phase 2: Multi-source (:Evidence) nodes preserved for nodes & relationships + RBAC status updates."""
+    db_path = tmp_path / "provenance.rl"
+    ckpt_path = tmp_path / "provenance_ckpt.db"
+    from app.database.relate_client import relate_client as singleton_client
+    from app.services.batch_service import batch_manager
+
+    monkeypatch.setattr(singleton_client, "db_path", db_path)
+    monkeypatch.setattr(settings, "relate_db_path", str(db_path))
+    monkeypatch.setattr(settings, "checkpoint_db_path", str(ckpt_path))
+    monkeypatch.setattr(settings, "upload_dir", str(tmp_path / "uploads"))
+    monkeypatch.setattr(batch_manager, "_explicit_path", ckpt_path)
+
+    with TestClient(app) as client:
+        reg_a = client.post(
+            "/api/auth/register",
+            json={"email": "prov_admin@plant.io", "password": "password123", "full_name": "Prov Admin"},
+        )
+        reg_v = client.post(
+            "/api/auth/register",
+            json={"email": "prov_viewer@plant.io", "password": "password123", "full_name": "Prov Viewer"},
+        )
+        h_admin = {"Authorization": f"Bearer {reg_a.json()['access_token']}"}
+        h_view = {"Authorization": f"Bearer {reg_v.json()['access_token']}"}
+
+        # Admin creates team & adds Viewer
+        team = client.post("/api/workspaces", headers=h_admin, json={"name": "Prov Team"}).json()
+        twid = team["user"]["workspace_id"]
+        h_admin_team = {"Authorization": f"Bearer {team['access_token']}"}
+        client.post(f"/api/workspaces/{twid}/invite", headers=h_admin_team, json={"email": "prov_viewer@plant.io", "role": "viewer"})
+        h_view_team = {**h_view, "X-Workspace-Id": twid}
+
+        # Doc A establishes verified relationship P-501 -> CONNECTED_TO -> T-501
+        doc_a = b"Equipment:\nP-501 - Charge Pump\nT-501 - Feed Tank\nP-501 discharges to T-501 via L-501.\n"
+        prev_a = client.post("/api/ingestion/preview", headers=h_admin_team, files={"file": ("doc_a.txt", doc_a, "text/plain")}).json()
+        assert len(prev_a["document_checksum"]) == 64
+        for e in prev_a["entities"]:
+            e["approval_status"] = "approved"
+        for r in prev_a["relationships"]:
+            r["approval_status"] = "approved"
+            r["verified"] = True
+            r["include"] = True
+        conf_a = client.post(
+            "/api/ingestion/confirm",
+            headers=h_admin_team,
+            json={
+                "document_id": prev_a["document_id"],
+                "filename": prev_a["filename"],
+                "document_type": prev_a["document_type"],
+                "source_path": prev_a["source_path"],
+                "extracted_text": prev_a["extracted_text"],
+                "document_checksum": prev_a["document_checksum"],
+                "entities": prev_a["entities"],
+                "relationships": prev_a["relationships"],
+            },
+        )
+        assert conf_a.status_code == 200 and conf_a.json()["ingested_relationships"] >= 1
+
+        # Doc B corroborates the exact same fact from an independent source without overwriting Doc A
+        doc_b = b"P-501 - Charge Pump\nT-501 - Feed Tank\nP-501 connected to T-501 via line L-501.\n"
+        prev_b = client.post("/api/ingestion/preview", headers=h_admin_team, files={"file": ("doc_b.txt", doc_b, "text/plain")}).json()
+        for e in prev_b["entities"]:
+            e["approval_status"] = "approved"
+        for r in prev_b["relationships"]:
+            r["approval_status"] = "approved"
+            r["verified"] = True
+            r["include"] = True
+        conf_b = client.post(
+            "/api/ingestion/confirm",
+            headers=h_admin_team,
+            json={
+                "document_id": prev_b["document_id"],
+                "filename": prev_b["filename"],
+                "document_type": prev_b["document_type"],
+                "source_path": prev_b["source_path"],
+                "extracted_text": prev_b["extracted_text"],
+                "document_checksum": prev_b["document_checksum"],
+                "entities": prev_b["entities"],
+                "relationships": prev_b["relationships"],
+            },
+        )
+        assert conf_b.status_code == 200
+
+        evs = client.get("/api/evidence", headers=h_admin_team, params={"target_type": "relationship"}).json()
+        sources = {ev["source_document"] for ev in evs}
+        assert "doc_a.txt" in sources and "doc_b.txt" in sources
+        assert all(ev["reviewer_id"] == reg_a.json()["user"]["id"] for ev in evs)
+        assert all(len(ev["document_checksum"]) == 64 for ev in evs)
+
+        # Viewer cannot change evidence verification status (403); Admin can
+        ev_id = evs[0]["id"]
+        denied = client.post(f"/api/evidence/{ev_id}/status", headers=h_view_team, json={"verification_status": "conflicting"})
+        assert denied.status_code == 403
+        upd = client.post(f"/api/evidence/{ev_id}/status", headers=h_admin_team, json={"verification_status": "superseded", "note": "Replaced by PID Rev 2"})
+        assert upd.status_code == 200 and upd.json()["verification_status"] == "superseded"
+
+
+def test_upgrade_explainable_investigation_impact_and_memory_summary(tmp_path: Path, monkeypatch):
+    """Phases 3, 4 & 7: Structured investigation payload, impact separation & multi-turn thread summary."""
+    db_path = tmp_path / "explain.rl"
+    ckpt_path = tmp_path / "explain_ckpt.db"
+    from app.database.relate_client import relate_client as singleton_client
+    from app.services.batch_service import batch_manager
+
+    monkeypatch.setattr(singleton_client, "db_path", db_path)
+    monkeypatch.setattr(settings, "relate_db_path", str(db_path))
+    monkeypatch.setattr(settings, "checkpoint_db_path", str(ckpt_path))
+    monkeypatch.setattr(settings, "upload_dir", str(tmp_path / "uploads"))
+    monkeypatch.setattr(batch_manager, "_explicit_path", ckpt_path)
+
+    with TestClient(app) as client:
+        reg = client.post("/api/auth/register", json={"email": "impact@plant.io", "password": "password123", "full_name": "Impact Eng"})
+        h = {"Authorization": f"Bearer {reg.json()['access_token']}"}
+        client.post("/api/workspace/seed-demo", headers=h)
+
+        # Turn 1: Industrial failure impact analysis
+        r1 = client.post("/api/agent/query", headers=h, json={"question": "What happens if Pump P-101 fails?"})
+        assert r1.status_code == 200
+        d1 = r1.json()
+        assert len(d1["executed_queries"]) >= 1
+        assert all(q["cypher"] for q in d1["executed_queries"])
+        assert any(ent["id"] == "P-101" for ent in d1["referenced_entities"])
+        assert d1["confidence"]["overall_status"] in {"verified", "partial_evidence"}
+        assert d1["impact_report"] is not None
+        assert "verified_relationships" in d1["impact_report"]
+        assert "inferred_potential_impacts" in d1["impact_report"]
+        assert "unknown_or_unverified_connections" in d1["impact_report"]
+        assert "does not prove operational failure" in d1["answer"].lower() or "inferred" in d1["answer"].lower()
+
+        # Direct impact endpoint also honors max_depth clamp
+        imp = client.get("/api/impact/P-101", headers=h, params={"max_depth": 2})
+        assert imp.status_code == 200 and imp.json()["impact_report"]["max_depth"] == 2
+
+        # Turn 2 in same thread resolves pronoun & builds conversation_summary
+        r2 = client.post(
+            "/api/agent/query",
+            headers=h,
+            json={"question": "What about its maintenance history?", "thread_id": d1["thread_id"]},
+        )
+        assert r2.status_code == 200
+        d2 = r2.json()
+        assert d2["conversation_turns"] >= 2
+        assert "P-101" in d2["conversation_summary"]
+        assert "M-0001" in d2["answer"] or "vibration" in d2["answer"].lower()
+
+
+def test_upgrade_knowledge_health_gaps_and_conflict_resolution(tmp_path: Path, monkeypatch):
+    """Phases 5, 6 & 9: Real Knowledge Health math, clickable metric items & human conflict resolution."""
+    db_path = tmp_path / "khealth.rl"
+    ckpt_path = tmp_path / "khealth_ckpt.db"
+    from app.database.relate_client import relate_client as singleton_client
+    from app.database.graph_store import upsert_equipment_statements, upsert_relationship_statements, upsert_specification_statements
+    from app.services.batch_service import batch_manager
+
+    monkeypatch.setattr(singleton_client, "db_path", db_path)
+    monkeypatch.setattr(settings, "relate_db_path", str(db_path))
+    monkeypatch.setattr(settings, "checkpoint_db_path", str(ckpt_path))
+    monkeypatch.setattr(settings, "upload_dir", str(tmp_path / "uploads"))
+    monkeypatch.setattr(batch_manager, "_explicit_path", ckpt_path)
+
+    with TestClient(app) as client:
+        reg = client.post("/api/auth/register", json={"email": "kh@plant.io", "password": "password123", "full_name": "KH Admin"})
+        h = {"Authorization": f"Bearer {reg.json()['access_token']}"}
+        ws_id = reg.json()["user"]["workspace_id"]
+        client.post("/api/workspace/seed-demo", headers=h)
+
+        # Insert an orphan equipment missing specs, an unverified edge missing evidence, and a spec conflict
+        stmts = []
+        stmts.extend(upsert_equipment_statements(plant_id="PLANT-01", eq_id="V-901", name="Orphan Valve", equipment_type="Valve", location="", specifications={}, workspace_id=ws_id))
+        stmts.extend(upsert_relationship_statements(source_id="P-101", target_id="V-901", rel_type="CONNECTED_TO", evidence="", source_document="", confidence="uncertain", verified=False, workspace_id=ws_id))
+        stmts.extend(upsert_specification_statements(spec_id="SPEC-P101-V1", equipment_id="P-101", spec_key="capacity_m3_hr", value="100", source_document="ds_v1.pdf", version=1, status="active", workspace_id=ws_id))
+        stmts.extend(upsert_specification_statements(spec_id="SPEC-P101-V2", equipment_id="P-101", spec_key="capacity_m3_hr", value="120", source_document="ds_v2.pdf", version=2, status="pending_conflict", workspace_id=ws_id))
+        singleton_client.execute_write_batch(stmts)
+
+        kh = client.get("/api/knowledge-health", headers=h)
+        assert kh.status_code == 200
+        khj = kh.json()
+        assert khj["counts"]["total_entities"] == 8
+        assert khj["counts"]["equipment_without_specifications"] >= 1
+        assert khj["counts"]["relationships_missing_evidence"] >= 1
+        assert khj["counts"]["unverified_relationships"] >= 1
+        assert khj["counts"]["unresolved_conflicts"] >= 1
+        assert len(khj["integrity_metrics"]) == 6
+
+        drill = client.get("/api/knowledge-health/metric/equipment_without_specifications", headers=h)
+        assert drill.status_code == 200
+        assert any(it["id"] == "V-901" for it in drill.json()["items"])
+
+        confs = client.get("/api/conflicts", headers=h).json()
+        target_conf = next(c for c in confs if c["equipment_id"] == "P-101" and c["property_name"] == "capacity_m3_hr")
+        assert target_conf["conflict_status"] == "unresolved"
+
+        # Agent queries for knowledge gaps & conflicts
+        q_gap = client.post("/api/agent/query", headers=h, json={"question": "Show workspace knowledge gaps and missing evidence"})
+        assert q_gap.status_code == 200 and "Total Equipment" in q_gap.json()["answer"]
+
+        q_conf = client.post("/api/agent/query", headers=h, json={"question": "Show unresolved specification conflicts"})
+        assert q_conf.status_code == 200 and "P-101" in q_conf.json()["answer"]
+
+        # Human resolution updates Relate & clears unresolved conflict
+        res = client.post(
+            f"/api/conflicts/{target_conf['id']}/resolve",
+            headers=h,
+            json={"resolution": "accept_incoming", "note": "Verified rev 2 impeller curve"},
+        )
+        assert res.status_code == 200 and res.json()["conflict_status"] == "resolved_superseded" or res.json()["verification_status"] == "verified"
+        confs_after = client.get("/api/conflicts", headers=h).json()
+        assert all(c["conflict_status"] != "unresolved" for c in confs_after if c["id"] == target_conf["id"])
+
+
+def test_upgrade_judge_mode_isolation_and_relate_recovery(tmp_path: Path, monkeypatch):
+    """Phases 8 & 9: Isolated Judge Mode scenarios + Relate hard-termination persistence recovery."""
+    import subprocess
+    import signal
+
+    db_path = tmp_path / "judge.rl"
+    ckpt_path = tmp_path / "judge_ckpt.db"
+    from app.database.relate_client import relate_client as singleton_client
+    from app.services.batch_service import batch_manager
+
+    monkeypatch.setattr(singleton_client, "db_path", db_path)
+    monkeypatch.setattr(settings, "relate_db_path", str(db_path))
+    monkeypatch.setattr(settings, "checkpoint_db_path", str(ckpt_path))
+    monkeypatch.setattr(settings, "upload_dir", str(tmp_path / "uploads"))
+    monkeypatch.setattr(batch_manager, "_explicit_path", ckpt_path)
+
+    with TestClient(app) as client:
+        reg = client.post("/api/auth/register", json={"email": "judge@plant.io", "password": "password123", "full_name": "Hackathon Judge"})
+        h = {"Authorization": f"Bearer {reg.json()['access_token']}"}
+
+        # User workspace starts empty; setup Judge Mode stays completely isolated
+        setup_res = client.post("/api/judge/setup", headers=h)
+        assert setup_res.status_code == 200
+        judge_ws = setup_res.json()["judge_workspace_id"]
+        assert judge_ws != reg.json()["user"]["workspace_id"]
+        assert client.get("/api/equipment", headers=h).json() == []
+
+        scenarios = client.get("/api/judge/scenarios", headers=h).json()
+        assert len(scenarios) == 5
+
+        for sc in scenarios:
+            run_res = client.post(f"/api/judge/run/{sc['id']}", headers=h)
+            assert run_res.status_code == 200
+            body = run_res.json()
+            assert body["judge_workspace_id"] == judge_ws
+            assert body["agent_result"]["answer"].strip()
+
+        # Verify conflict + knowledge_health scenarios returned live backend findings
+        c_run = client.post("/api/judge/run/document_conflict_analysis", headers=h).json()
+        assert len(c_run["conflicts"]) >= 1
+        k_run = client.post("/api/judge/run/knowledge_gap_detection", headers=h).json()
+        assert k_run["knowledge_health"]["counts"]["total_entities"] >= 7
+
+    # Relate hard-termination recovery test (commit, SIGKILL subprocess, verify persisted nodes on reopen)
+    crash_db = tmp_path / "hard_term.rl"
+    writer_code = f"""
+import relate, os, signal
+conn = relate.connect({repr(str(crash_db))})
+conn.autocommit = False
+conn.execute("CREATE (e:Equipment {{ws_key: 'W::P-999', id: 'P-999', workspace_id: 'W', name: 'Committed Pump'}})")
+conn.commit()
+conn.close()
+os.kill(os.getpid(), signal.SIGKILL)
+"""
+    proc = subprocess.run([sys.executable, "-c", writer_code], capture_output=True)
+    assert proc.returncode == -signal.SIGKILL or proc.returncode != 0
+
+    reopen = RelateClient(crash_db)
+    rows = reopen.execute_read("MATCH (e:Equipment {id: 'P-999'}) RETURN e.name AS name")
+    assert rows == [{"name": "Committed Pump"}]

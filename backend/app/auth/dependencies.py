@@ -1,9 +1,9 @@
 from __future__ import annotations
 
-from typing import Tuple
+from typing import Optional, Tuple
 
 import jwt
-from fastapi import Depends, HTTPException, status
+from fastapi import Depends, Header, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from app.auth.security import decode_access_token
@@ -16,6 +16,7 @@ bearer_scheme = HTTPBearer(auto_error=False)
 
 def _decode_and_verify(
     credentials: HTTPAuthorizationCredentials | None,
+    requested_workspace_id: Optional[str] = None,
 ) -> Tuple[UserProfile, str, int]:
     if credentials is None or credentials.scheme.lower() != "bearer":
         raise HTTPException(
@@ -41,6 +42,8 @@ def _decode_and_verify(
         ) from exc
 
     user_id = payload.get("sub")
+    token_ws_id = payload.get("workspace_id")
+    effective_ws_id = (requested_workspace_id or "").strip() or token_ws_id
     jti = payload.get("jti", "")
     exp = int(payload.get("exp", 0))
     if not user_id:
@@ -57,7 +60,12 @@ def _decode_and_verify(
                 detail="Token has been logged out.",
                 headers={"WWW-Authenticate": "Bearer"},
             )
-        user = get_user_by_id(user_id, client=relate_client)
+        user = get_user_by_id(user_id, workspace_id=effective_ws_id, client=relate_client)
+    except PermissionError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=str(exc),
+        ) from exc
     except RelateDatabaseError as exc:
         raise HTTPException(status_code=503, detail=f"Relate database error: {exc}") from exc
 
@@ -73,12 +81,32 @@ def _decode_and_verify(
 
 def get_current_user(
     credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
+    x_workspace_id: Optional[str] = Header(default=None),
 ) -> UserProfile:
-    user, _, _ = _decode_and_verify(credentials)
+    user, _, _ = _decode_and_verify(credentials, requested_workspace_id=x_workspace_id)
     return user
 
 
 def get_current_session(
     credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
+    x_workspace_id: Optional[str] = Header(default=None),
 ) -> Tuple[UserProfile, str, int]:
-    return _decode_and_verify(credentials)
+    return _decode_and_verify(credentials, requested_workspace_id=x_workspace_id)
+
+
+def require_role(*allowed_roles: str):
+    """FastAPI dependency enforcing live RBAC workspace roles (viewer, reviewer, admin)."""
+    allowed = set(allowed_roles)
+
+    def _checker(current_user: UserProfile = Depends(get_current_user)) -> UserProfile:
+        if current_user.workspace_role not in allowed:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=(
+                    f"Permission denied: role '{current_user.workspace_role}' cannot perform this action "
+                    f"(requires one of: {', '.join(sorted(allowed))})."
+                ),
+            )
+        return current_user
+
+    return _checker

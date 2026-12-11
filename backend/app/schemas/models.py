@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 from pydantic import BaseModel, Field
 
 
@@ -22,6 +22,9 @@ class UserProfile(BaseModel):
     full_name: str
     workspace_id: str
     workspace_name: str
+    workspace_role: str = "admin"  # viewer | reviewer | admin
+    workspace_type: str = "personal"  # personal | team
+    is_workspace_owner: bool = True
     created_at: Optional[str] = None
 
 
@@ -69,8 +72,12 @@ class RelationshipEdgeItem(BaseModel):
     line_tag: Optional[str] = None
     evidence: Optional[str] = None
     source_document: Optional[str] = None
+    page: Optional[int] = None
     confidence: str = "verified"
     verified: bool = True
+    verification_status: str = "verified"
+    evidence_count: int = 0
+    sources: List[str] = Field(default_factory=list)
 
 
 class DocumentItem(BaseModel):
@@ -85,6 +92,8 @@ class DocumentItem(BaseModel):
     processing_status: str = "ingested"
     file_size_bytes: int = 0
     extraction_method: str = ""
+    document_checksum: str = ""
+    document_version: int = 1
     warnings: List[str] = Field(default_factory=list)
     draft_preview: Optional["IngestionPreviewResponse"] = None
 
@@ -208,11 +217,60 @@ class PendingActionPreview(BaseModel):
     status: str = "pending_confirmation"  # pending_confirmation | executed | cancelled
 
 
+class ExecutedQueryItem(BaseModel):
+    tool: str
+    cypher: str
+    params: Dict[str, Any] = Field(default_factory=dict)
+    row_count: int = 0
+    status: str = "succeeded"
+    duration_ms: Optional[int] = None
+
+
+class ReferencedEntityItem(BaseModel):
+    id: str
+    name: str
+    equipment_type: str = "Equipment"
+    status: str = "Operational"
+    verification_status: str = "verified"
+    source_document: Optional[str] = None
+
+
+class RelationshipDetailItem(BaseModel):
+    edge_key: str
+    source: str
+    target: str
+    rel_type: str
+    line_tag: Optional[str] = None
+    evidence: str = ""
+    source_document: Optional[str] = None
+    page: Optional[int] = None
+    verification_status: str = "verified"
+    confidence: str = "verified"
+    evidence_count: int = 1
+
+
+class SourceDocumentRef(BaseModel):
+    document_id: Optional[str] = None
+    filename: str
+    document_version: int = 1
+    pages: List[int] = Field(default_factory=list)
+    verification_status: str = "verified"
+
+
+class ConfidenceAssessment(BaseModel):
+    overall_status: str = "verified"  # verified | partial_evidence | uncertain | no_data
+    verified_facts_count: int = 0
+    unverified_count: int = 0
+    conflicting_count: int = 0
+    uncertainty_notes: List[str] = Field(default_factory=list)
+
+
 class AgentQueryResponse(BaseModel):
     question: str
     answer: str
     thread_id: str = ""
     conversation_turns: int = 1
+    conversation_summary: str = ""
     mode: str  # "llm" or "deterministic_fallback"
     needs_clarification: bool = False
     error_category: Optional[str] = None
@@ -222,6 +280,14 @@ class AgentQueryResponse(BaseModel):
     pending_action: Optional[PendingActionPreview] = None
     steps: List[AgentStep]
     cypher_queries: List[str]
+    executed_queries: List[ExecutedQueryItem] = Field(default_factory=list)
+    referenced_entities: List[ReferencedEntityItem] = Field(default_factory=list)
+    relationship_details: List[RelationshipDetailItem] = Field(default_factory=list)
+    source_documents: List[SourceDocumentRef] = Field(default_factory=list)
+    page_references: List[int] = Field(default_factory=list)
+    confidence: Optional[ConfidenceAssessment] = None
+    missing_information: List[str] = Field(default_factory=list)
+    impact_report: Optional[Dict[str, Any]] = None
     highlighted_node_ids: List[str]
     highlighted_edge_ids: List[str]
     evidence: List[EvidenceReference]
@@ -428,6 +494,7 @@ class IngestionPreviewResponse(BaseModel):
     processing_status: str = "pending_review"
     workspace_id: str = "default"
     document_version: int = 1
+    document_checksum: str = ""
     classification: Optional[ClassificationInfo] = None
     warnings: List[str] = Field(default_factory=list)
     extracted_text_preview: str
@@ -457,6 +524,8 @@ class IngestionConfirmRequest(BaseModel):
     plant_id: str = "PLANT-01"
     plant_name: str = "Demo Water Treatment Plant"
     document_version: int = 1
+    document_checksum: str = ""
+    reviewer_id: Optional[str] = None
     entities: List[ExtractedEntityDraft] = Field(default_factory=list)
     relationships: List[ExtractedRelationshipDraft] = Field(default_factory=list)
     maintenance_records: List[ExtractedMaintenanceDraft] = Field(default_factory=list)
@@ -707,3 +776,184 @@ class BatchApproveResponse(BaseModel):
 class BatchRejectRequest(BaseModel):
     doc_record_ids: List[str] = Field(default_factory=list)
     reason: str = Field(..., min_length=3, max_length=500)
+
+
+# Edit 8 Part 2 — Team Workspaces & RBAC
+class WorkspaceSummary(BaseModel):
+    id: str
+    name: str
+    workspace_type: str = "personal"  # personal | team
+    owner_user_id: str
+    role: str = "admin"  # viewer | reviewer | admin
+    is_owner: bool = False
+    member_count: int = 1
+    created_at: Optional[str] = None
+
+
+class WorkspaceCreateRequest(BaseModel):
+    name: str = Field(..., min_length=2, max_length=120)
+
+
+class WorkspaceInviteRequest(BaseModel):
+    email: str = Field(..., min_length=3, max_length=254)
+    role: Literal["viewer", "reviewer", "admin"] = "viewer"
+
+
+class WorkspaceMemberRoleUpdateRequest(BaseModel):
+    role: Literal["viewer", "reviewer", "admin"]
+
+
+class WorkspaceTransferOwnershipRequest(BaseModel):
+    new_owner_user_id: str
+
+
+class WorkspaceMemberItem(BaseModel):
+    user_id: str
+    email: str
+    full_name: str
+    role: str
+    is_owner: bool = False
+    joined_at: Optional[str] = None
+    invited_by: Optional[str] = None
+
+
+# Edit 8 Part 3 — Streaming Telemetry & Anomaly Alerts
+class TelemetryConnectorCreate(BaseModel):
+    name: str = Field(..., min_length=2, max_length=120)
+    connector_type: Literal["http_push", "http_poll", "csv_import", "mqtt", "opcua"]
+    endpoint_url: Optional[str] = None
+    poll_interval_seconds: int = Field(default=60, ge=5, le=86400)
+    config: Dict[str, Any] = Field(default_factory=dict)
+
+
+class TelemetryEventIngest(BaseModel):
+    source_id: str = Field(default="http-push-default", min_length=1, max_length=100)
+    sensor_id: str = Field(..., min_length=1, max_length=100)
+    equipment_id: str = Field(..., min_length=1, max_length=60)
+    metric: str = Field(..., min_length=1, max_length=60)
+    value: float
+    unit: str = Field(..., min_length=1, max_length=30)
+    timestamp: str
+    idempotency_key: Optional[str] = None
+
+
+class TelemetryRuleCreate(BaseModel):
+    equipment_id: str = Field(..., min_length=1, max_length=60)
+    metric: str = Field(..., min_length=1, max_length=60)
+    min_threshold: Optional[float] = None
+    max_threshold: Optional[float] = None
+    max_delta: Optional[float] = None
+    stale_after_seconds: int = Field(default=300, ge=10, le=86400)
+    severity: Literal["Low", "Medium", "High", "Critical"] = "High"
+    detection_type: Literal["rule_based", "statistical_zscore"] = "rule_based"
+
+
+class TelemetryMappingReviewRequest(BaseModel):
+    sensor_id: str
+    equipment_id: str
+    metric: str
+    unit: str
+    action: Literal["verify", "reject"] = "verify"
+
+
+class TelemetryAlertAckRequest(BaseModel):
+    status: Literal["acknowledged", "false_positive", "resolved"] = "acknowledged"
+    note: Optional[str] = Field(default=None, max_length=500)
+
+
+# Phase 2–8 Evidence, Knowledge Health, Conflicts & Judge Mode DTOs
+class EvidenceClaimDTO(BaseModel):
+    id: str
+    workspace_id: str = "PLANT-01"
+    target_type: str  # node | relationship
+    target_id: str
+    target_label: str = ""
+    source_document_id: str = ""
+    source_document: str = ""
+    document_version: int = 1
+    page_number: Optional[int] = None
+    extracted_text: str = ""
+    bbox: Optional[List[float]] = None
+    extraction_method: str = ""
+    extraction_confidence: float = 1.0
+    confidence_label: str = "verified"
+    verification_status: str = "verified"  # verified | unverified | rejected | conflicting | superseded
+    reviewer_id: str = ""
+    reviewed_at: str = ""
+    document_checksum: str = ""
+    created_at: str = ""
+
+
+class EvidenceStatusUpdateRequest(BaseModel):
+    verification_status: Literal["verified", "unverified", "rejected", "conflicting", "superseded"]
+    note: Optional[str] = Field(default=None, max_length=500)
+
+
+class KnowledgeGapItem(BaseModel):
+    id: str
+    category: str
+    item_type: str  # equipment | relationship | document | conflict | review
+    title: str
+    detail: str
+    source_document: Optional[str] = None
+    severity: str = "Medium"
+
+
+class IntegrityMetricItem(BaseModel):
+    key: str
+    label: str
+    value_pct: float
+    numerator: int
+    denominator: int
+    formula: str
+    definition: str
+
+
+class KnowledgeHealthResponse(BaseModel):
+    workspace_id: str
+    computed_at: str
+    counts: Dict[str, int]
+    integrity_metrics: List[IntegrityMetricItem]
+    affected_by_metric: Dict[str, List[KnowledgeGapItem]] = Field(default_factory=dict)
+
+
+class ConflictRecordItem(BaseModel):
+    id: str
+    conflict_kind: str = "specification"  # specification | relationship
+    equipment_id: str
+    property_name: str
+    previous_value: str
+    new_value: str
+    previous_source: str = ""
+    previous_version: int = 1
+    new_source: str = ""
+    new_version: int = 2
+    page_number: Optional[int] = None
+    evidence: str = ""
+    verification_status: str = "pending"
+    conflict_status: str = "unresolved"  # unresolved | resolved_keep_existing | resolved_accept_incoming | resolved_superseded
+    reviewer_id: Optional[str] = None
+    reviewed_at: Optional[str] = None
+
+
+class ConflictResolutionRequest(BaseModel):
+    resolution: Literal["keep_existing", "accept_incoming", "mark_superseded"]
+    note: Optional[str] = Field(default=None, max_length=500)
+
+
+class JudgeScenarioInfo(BaseModel):
+    id: str
+    title: str
+    category: str
+    question: str
+    description: str
+    what_it_proves: List[str] = Field(default_factory=list)
+
+
+class JudgeRunResponse(BaseModel):
+    scenario: JudgeScenarioInfo
+    judge_workspace_id: str
+    agent_result: Optional[AgentQueryResponse] = None
+    knowledge_health: Optional[KnowledgeHealthResponse] = None
+    conflicts: List[ConflictRecordItem] = Field(default_factory=list)
+    evidence_samples: List[EvidenceClaimDTO] = Field(default_factory=list)

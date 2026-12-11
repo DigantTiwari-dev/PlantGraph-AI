@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import json
 import sys
 from pathlib import Path
@@ -18,9 +19,10 @@ from app.config import settings
 from app.database.graph_store import (
     upsert_document_statements,
     upsert_equipment_statements,
+    upsert_evidence_statements,
     upsert_maintenance_statements,
     upsert_plant_statement,
-    upsert_relationship_statements, 
+    upsert_relationship_statements,
 )
 from app.database.relate_client import RelateClient
 
@@ -217,6 +219,7 @@ def seed_database(
     db_path: Path | None = None,
     sample_dir: Path | None = None,
     workspace_id: str = "PLANT-01",
+    include_evidence: bool = False,
 ) -> Dict[str, Any]:
     target_db = db_path or settings.db_file
     source_dir = sample_dir or settings.sample_data_path
@@ -282,7 +285,9 @@ def seed_database(
             )
         )
 
+    doc_map = {doc["filename"]: doc for doc in data["documents"]}
     for doc in data["documents"]:
+        doc["checksum"] = hashlib.sha256((doc.get("extracted_text") or "").encode("utf-8")).hexdigest()
         statements.extend(
             upsert_document_statements(
                 doc_id=doc["id"],
@@ -293,8 +298,52 @@ def seed_database(
                 mentioned_equipment_ids=doc["mentioned_equipment_ids"],
                 workspace_id=workspace_id,
                 processing_status="ingested",
+                document_checksum=doc["checksum"],
             )
         )
+
+    if include_evidence:
+        for eq in data["equipment"]:
+            doc_obj = doc_map.get(eq["source_document"], {})
+            statements.extend(
+                upsert_evidence_statements(
+                    workspace_id=workspace_id,
+                    target_type="node",
+                    target_id=eq["id"],
+                    target_label=f"{eq['id']} ({eq['name']})",
+                    source_document_id=doc_obj.get("id", ""),
+                    source_document=eq["source_document"],
+                    document_version=1,
+                    page_number=1,
+                    extracted_text=eq["description"],
+                    extraction_method="synthetic_seed",
+                    confidence_label="verified",
+                    verification_status="verified",
+                    reviewer_id="seed_validator",
+                    document_checksum=doc_obj.get("checksum", ""),
+                )
+            )
+        for rel in data["relationships"]:
+            doc_obj = doc_map.get(rel["source_document"], {})
+            edge_key = f"{rel['source']}->{rel['type']}->{rel['target']}->{rel['line_tag'] or ''}"
+            statements.extend(
+                upsert_evidence_statements(
+                    workspace_id=workspace_id,
+                    target_type="relationship",
+                    target_id=edge_key,
+                    target_label=f"{rel['source']} -> {rel['type']} -> {rel['target']}",
+                    source_document_id=doc_obj.get("id", ""),
+                    source_document=rel["source_document"],
+                    document_version=1,
+                    page_number=1,
+                    extracted_text=rel["evidence"],
+                    extraction_method="synthetic_seed",
+                    confidence_label="verified",
+                    verification_status="verified",
+                    reviewer_id="seed_validator",
+                    document_checksum=doc_obj.get("checksum", ""),
+                )
+            )
 
     client = RelateClient(target_db)
     tx_result = client.execute_write_batch(statements)
