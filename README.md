@@ -70,7 +70,7 @@ flowchart TB
 
 ## 4. Document Ingestion & Extraction Workflow
 
-Supported formats: **PDF**, **CSV**, **JSON**, **TXT**, **Excel (`.xlsx` / `.xls`)** (multi-file upload with per-file progress and path sanitization).
+Supported formats: **PDF**, **DOCX**, **Excel (`.xlsx` / `.xls`)**, **CSV**, **TXT**, **JSON**, and CAD drawings (**`.dxf`**, **`.svg`**) — supporting both interactive single-file HITL review and unbounded scalable chunked batch uploads.
 
 Pipeline flow in [extractor.py](file:///Users/diganttiwari/Documents/PlantGraph%20AI/backend/app/ingestion/extractor.py):
 
@@ -156,30 +156,36 @@ Implemented across [dependency_analyzer.py](file:///Users/diganttiwari/Documents
 ## 9. Tech Stack & Project Structure
 
 - **Graph Database**: Relate (`relate-db`), Cypher
-- **Backend**: Python 3.14, FastAPI, LangGraph, LangChain Core/OpenAI, PyMuPDF, OpenPyXL, PyJWT, Pydantic, SQLite, Pytest
-- **Frontend**: React 18, Vite, Tailwind CSS v4, React Flow (`reactflow`), Lucide React, Axios
+- **Backend**: Python 3.14, FastAPI, LangGraph, Google Gen AI SDK (`google-genai`), LangChain Core/OpenAI, PyMuPDF, OpenPyXL, PyJWT, Pydantic, SQLite, Pytest
+- **Frontend**: React 18, Vite, Tailwind CSS v4, React Flow (`reactflow`), Three.js (`three`), Lucide React, Axios
+
+### Recent Capabilities (Edits 5–7 + Gemini & Unlimited Batch Scaling)
+- **Google Gemini Integration & Conversational Routing** ([llm_provider.py](file:///Users/diganttiwari/Documents/PlantGraph%20AI/backend/app/agent/llm_provider.py), [graph_agent.py](file:///Users/diganttiwari/Documents/PlantGraph%20AI/backend/app/agent/graph_agent.py)): Uses the official `google-genai` SDK (`gemini-2.5-flash` default, configurable via `LLM_PROVIDER`) bound to all 12 Relate LangGraph tools; routes casual greetings and help queries (`"Hey"`, `"What can you do?"`) directly without spurious Relate searches; and degrades safely with secret-redacted notices and UI retry on provider/network errors.
+- **Scalable Unlimited Batch Review & Bulk Approval** ([batch_service.py](file:///Users/diganttiwari/Documents/PlantGraph%20AI/backend/app/services/batch_service.py), [batch_reviewer.py](file:///Users/diganttiwari/Documents/PlantGraph%20AI/backend/app/ingestion/batch_reviewer.py), [BatchReviewPage.jsx](file:///Users/diganttiwari/Documents/PlantGraph%20AI/frontend/src/pages/BatchReviewPage.jsx)): No arbitrary total-file-count limit; chunked disk-streaming uploads with bounded concurrency, SHA-256 duplicate & idempotency-key deduplication, HTTP `429 Retry-After` queue backpressure, SQLite bounded worker pool with exponential backoff + restart recovery, 6-dimension AI + policy gate, exception resolver, and scope-confirmed transactional Relate approval.
+- **Evidence-Tiered Industrial Agent & XSS-Safe Markdown** ([MarkdownRenderer.jsx](file:///Users/diganttiwari/Documents/PlantGraph%20AI/frontend/src/components/MarkdownRenderer.jsx), [AssistantPage.jsx](file:///Users/diganttiwari/Documents/PlantGraph%20AI/frontend/src/pages/AssistantPage.jsx)): Pure-React sanitized Markdown (tables, code blocks, lists), verified graph path chains, `verified_graph` vs `extracted_document` vs conversational `agent_memory` distinction, execution-backed step tracking (`planned` / `succeeded` / `failed`), optimistic pending messages + retry UI, and reliable version comparisons.
+- **Dual 2D / 3D Knowledge Graph** ([GraphCanvas.jsx](file:///Users/diganttiwari/Documents/PlantGraph%20AI/frontend/src/components/GraphCanvas.jsx), [GraphCanvas3D.jsx](file:///Users/diganttiwari/Documents/PlantGraph%20AI/frontend/src/components/GraphCanvas3D.jsx), [GraphExplorerPage.jsx](file:///Users/diganttiwari/Documents/PlantGraph%20AI/frontend/src/pages/GraphExplorerPage.jsx)): Instant `[ 2D View ] [ 3D View ]` toggle sharing normalized Relate data without re-fetching, synchronized selection/filters/path highlights, Three.js OrbitControls + 3D force layout + directional edges, camera focus/reset/re-layout, and server-side `/api/graph` `limit`, `search`, and `focus_id` neighborhood loading.
 
 ```text
 PlantGraph AI/
 ├── backend/
 │   ├── app/
-│   │   ├── agent/          # graph_agent.py, tools.py, checkpointing.py, memory.py
+│   │   ├── agent/          # graph_agent.py, llm_provider.py, tools.py, checkpointing.py, memory.py
 │   │   ├── api/            # auth_routes.py, routes.py
 │   │   ├── auth/           # security.py, service.py, dependencies.py
 │   │   ├── database/       # relate_client.py, graph_store.py, dependency_analyzer.py
-│   │   ├── ingestion/      # classifier.py, extractor.py, entity_resolution.py, extractors/
+│   │   ├── ingestion/      # classifier.py, extractor.py, batch_reviewer.py, entity_resolution.py, extractors/
 │   │   ├── schemas/        # models.py
-│   │   ├── services/       # plant_service.py, record_management.py, audit_service.py
+│   │   ├── services/       # plant_service.py, batch_service.py, record_management.py, audit_service.py
 │   │   ├── config.py
 │   │   ├── main.py
 │   │   └── mcp_server.py
 │   ├── scripts/            # seed_dataset.py, inspect_graph.py
-│   └── tests/              # test_plantgraph_backend.py (20 tests)
+│   └── tests/              # test_plantgraph_backend.py (28 tests)
 ├── frontend/
 │   └── src/
-│       ├── components/     # Sidebar.jsx, GraphCanvas.jsx, StatusBadge.jsx
+│       ├── components/     # Sidebar.jsx, GraphCanvas.jsx, GraphCanvas3D.jsx, MarkdownRenderer.jsx, StatusBadge.jsx
 │       ├── pages/          # AuthPage, DashboardPage, AssistantPage, GraphExplorerPage,
-│       │                   # IngestionPage, MaintenancePage, RecordsManagerPage
+│       │                   # IngestionPage, BatchReviewPage, MaintenancePage, RecordsManagerPage
 │       └── services/       # api.js
 ├── data/                   # plantgraph.rl, langgraph_checkpoints.db, uploads/
 ├── sample_data/            # equipment.csv, relationships.csv, maintenance.csv, plant_data.json, documents/
@@ -213,10 +219,15 @@ Copy `.env.example` to `.env` in the repository root if you want custom paths, s
 | `UPLOAD_DIR` | `./data/uploads` | Uploaded document storage path |
 | `SAMPLE_DATA_DIR` | `./sample_data` | Synthetic plant dataset path |
 | `CORS_ORIGINS` | `http://localhost:5173,http://127.0.0.1:5173` | Allowed frontend origins |
-| `OPENAI_API_KEY` | *(empty)* | Optional OpenAI/compatible API key |
-| `OPENAI_MODEL` | `gpt-4o-mini` | Model used when `OPENAI_API_KEY` is set |
-| `GEMINI_API_KEY` | *(empty)* | Optional Gemini API key |
-| `GEMINI_MODEL` | `gemini-2.5-flash` | Model used when `GEMINI_API_KEY` is set |
+| `LLM_PROVIDER` | `gemini` | Primary LLM provider (`gemini` or `openai`) |
+| `GEMINI_API_KEY` | *(empty)* | Google Gemini API key (via official `google-genai` SDK) |
+| `GEMINI_MODEL` | `gemini-2.5-flash` | Gemini model ID |
+| `OPENAI_API_KEY` | *(empty)* | Optional OpenAI API key (when `LLM_PROVIDER=openai`) |
+| `OPENAI_MODEL` | `gpt-4o-mini` | Model used when `LLM_PROVIDER=openai` |
+| `BATCH_UPLOAD_CHUNK_SIZE` | `25` | Chunk size (files per streaming upload request) |
+| `BATCH_MAX_CONCURRENT_UPLOADS` | `3` | Bounded concurrent upload requests from UI |
+| `BATCH_WORKER_COUNT` | `2` | Bounded background worker pool concurrency |
+| `BATCH_MAX_INFLIGHT_QUEUE` | `1000` | Backpressure queue ceiling (`429 Retry-After`) |
 
 ---
 
@@ -250,7 +261,7 @@ npm --prefix frontend run dev -- --host 127.0.0.1 --port 5173
 backend/.venv/bin/pytest -v backend/tests/test_plantgraph_backend.py
 npm --prefix frontend run build
 ```
-Latest verified run: **20 passed** in `test_plantgraph_backend.py` and clean `vite build` (`1678` modules transformed).
+Latest verified run: **28 passed** in `test_plantgraph_backend.py` (`19.15s`) and clean `vite build` (`1684` modules transformed in `1.69s`).
 
 ---
 

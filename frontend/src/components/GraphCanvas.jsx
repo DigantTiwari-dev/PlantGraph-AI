@@ -1,10 +1,11 @@
-import React, { useMemo } from 'react'
+import React, { useMemo, useState } from 'react'
 import ReactFlow, {
   Background,
   Controls,
   Handle,
   MarkerType,
   MiniMap,
+  Panel,
   Position,
 } from 'reactflow'
 import 'reactflow/dist/style.css'
@@ -210,6 +211,8 @@ export default function GraphCanvas({
   heightClass = 'h-[620px]',
 }) {
   const hasHighlightFilter = highlightedNodeIds.length > 0 || highlightedEdgeIds.length > 0
+  const [rfInstance, setRfInstance] = useState(null)
+  const [layoutOffset, setLayoutOffset] = useState(0)
 
   const { nodes, edges } = useMemo(() => {
     const rawNodes = graphData?.nodes || []
@@ -243,7 +246,9 @@ export default function GraphCanvas({
       return {
         id: n.id,
         type: 'plantNode',
-        position: positions[n.id] || { x: 0, y: 0 },
+        position: positions[n.id]
+          ? { x: positions[n.id].x + layoutOffset, y: positions[n.id].y }
+          : { x: 0, y: 0 },
         data: {
           id: n.id,
           equipmentType: isEq ? n.equipment_type : n.node_category,
@@ -312,7 +317,19 @@ export default function GraphCanvas({
     selectedNodeId,
     selectedEdgeId,
     hasHighlightFilter,
+    layoutOffset,
   ])
+
+  const handleFocusSelected = () => {
+    if (!rfInstance || !selectedNodeId) return
+    const targetNode = nodes.find((n) => n.id === selectedNodeId)
+    if (targetNode) {
+      rfInstance.setCenter(targetNode.position.x + 110, targetNode.position.y + 45, {
+        zoom: 1.15,
+        duration: 450,
+      })
+    }
+  }
 
   return (
     <div className={`w-full ${heightClass} rounded-xl border border-slate-800 bg-[#070b14] overflow-hidden`}>
@@ -320,6 +337,7 @@ export default function GraphCanvas({
         nodes={nodes}
         edges={edges}
         nodeTypes={nodeTypes}
+        onInit={setRfInstance}
         fitView
         fitViewOptions={{ padding: 0.2 }}
         minZoom={0.25}
@@ -327,6 +345,34 @@ export default function GraphCanvas({
         onNodeClick={(_, node) => onSelectNode && onSelectNode(node.data.raw)}
         onEdgeClick={(_, edge) => onSelectEdge && onSelectEdge(edge.data.raw)}
       >
+        <Panel position="top-right" className="flex items-center gap-1.5">
+          {selectedNodeId && (
+            <button
+              type="button"
+              onClick={handleFocusSelected}
+              className="px-2.5 py-1.5 rounded-lg bg-[#111827]/90 border border-cyan-500/40 text-[11px] font-medium text-cyan-300 hover:bg-slate-800 cursor-pointer"
+            >
+              Focus {selectedNodeId}
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => rfInstance?.fitView({ padding: 0.2, duration: 400 })}
+            className="px-2.5 py-1.5 rounded-lg bg-[#111827]/90 border border-slate-700 text-[11px] font-medium text-slate-200 hover:bg-slate-800 cursor-pointer"
+          >
+            Reset View
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setLayoutOffset((prev) => (prev === 0 ? 0.5 : 0))
+              setTimeout(() => rfInstance?.fitView({ padding: 0.2, duration: 350 }), 40)
+            }}
+            className="px-2.5 py-1.5 rounded-lg bg-[#111827]/90 border border-slate-700 text-[11px] font-medium text-slate-200 hover:bg-slate-800 cursor-pointer"
+          >
+            Re-Layout
+          </button>
+        </Panel>
         <Background color="#1e293b" gap={22} size={1} />
         <Controls />
         <MiniMap

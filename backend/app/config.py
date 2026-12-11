@@ -24,12 +24,21 @@ class Settings(BaseSettings):
     jwt_algorithm: str = "HS256"
     jwt_expire_minutes: int = 1440
 
-    llm_provider: str = ""
+    llm_provider: str = "gemini"  # "gemini" (default) | "openai"
     openai_api_key: str = ""
     openai_base_url: str = ""
     openai_model: str = "gpt-4o-mini"
     gemini_api_key: str = ""
     gemini_model: str = "gemini-2.5-flash"
+
+    # Scalable batch upload & background processing configuration
+    batch_upload_chunk_size: int = 25
+    batch_max_concurrent_uploads: int = 3
+    batch_worker_count: int = 2
+    batch_max_inflight_queue: int = 1000
+    batch_processing_timeout_seconds: int = 120
+    batch_max_retries: int = 3
+    batch_stale_upload_hours: int = 24
 
     def resolve_path(self, raw_path: str) -> Path:
         path = Path(raw_path)

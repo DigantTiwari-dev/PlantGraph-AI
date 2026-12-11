@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import time
 import uuid
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Set, Tuple, TypedDict
@@ -12,6 +13,13 @@ from langchain_core.tools import tool
 from langgraph.graph import END, START, StateGraph
 
 from app.agent.checkpointing import PersistentSQLiteSaver, get_checkpointer, make_scoped_thread_id
+from app.agent.llm_provider import (
+    GeminiLangGraphClient,
+    LLMProviderError,
+    classify_provider_exception,
+    get_active_provider,
+    has_llm_configured,
+)
 from app.agent.memory import extract_memorable_facts, retrieve_relevant_memories
 from app.agent.tools import (
     compare_document_versions,
@@ -77,7 +85,10 @@ class AgentState(TypedDict, total=False):
     severity_filter: Optional[str]
     needs_clarification: bool
     clarification_question: Optional[str]
+    error_category: Optional[str]
     plan: List[str]
+    graph_paths: List[Dict[str, Any]]
+    version_comparison: List[Dict[str, Any]]
     pending_action: Optional[Dict[str, Any]]
     mode: str
     steps: List[Dict[str, Any]]
@@ -91,17 +102,22 @@ class AgentState(TypedDict, total=False):
 
 
 def _has_llm_configured() -> bool:
-    if settings.openai_api_key.strip():
-        return True
-    if settings.gemini_api_key.strip():
-        return True
-    return False
+    return has_llm_configured()
 
 
 def _create_llm_client():
-    from langchain_openai import ChatOpenAI
+    provider = get_active_provider()
+    if provider == "gemini":
+        if not settings.gemini_api_key.strip():
+            return None
+        return GeminiLangGraphClient(
+            api_key=settings.gemini_api_key.strip(),
+            model=settings.gemini_model,
+        )
 
-    if settings.openai_api_key.strip():
+    if provider == "openai" and settings.openai_api_key.strip():
+        from langchain_openai import ChatOpenAI
+
         kwargs: Dict[str, Any] = {
             "model": settings.openai_model,
             "api_key": settings.openai_api_key.strip(),
@@ -110,14 +126,6 @@ def _create_llm_client():
         if settings.openai_base_url.strip():
             kwargs["base_url"] = settings.openai_base_url.strip()
         return ChatOpenAI(**kwargs)
-
-    if settings.gemini_api_key.strip():
-        return ChatOpenAI(
-            model=settings.gemini_model,
-            api_key=settings.gemini_api_key.strip(),
-            base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
-            temperature=0,
-        )
 
     return None
 
@@ -258,7 +266,58 @@ def _understand_intent(state: AgentState) -> AgentState:
         )
     )
 
-    if is_impact_of_delete:
+    q_alpha = re.sub(r"[^a-z0-9\s]", "", q_lower).strip()
+    is_greeting_msg = (
+        not mentioned_tags
+        and not mentioned_documents
+        and not target_type
+        and q_alpha in {
+            "hi",
+            "hey",
+            "hello",
+            "hiya",
+            "yo",
+            "good morning",
+            "good afternoon",
+            "good evening",
+            "how are you",
+            "how r u",
+            "whats up",
+            "what s up",
+            "thanks",
+            "thank you",
+            "thx",
+            "ok",
+            "okay",
+        }
+    )
+    is_capability_msg = (
+        not mentioned_tags
+        and not mentioned_documents
+        and not target_type
+        and (
+            q_alpha == "help"
+            or any(
+                phrase in q_alpha
+                for phrase in (
+                    "what can you do",
+                    "who are you",
+                    "what are you",
+                    "help me",
+                    "how do i use",
+                    "how does this work",
+                    "what are your capabilities",
+                    "how to use",
+                )
+            )
+        )
+    )
+
+    if is_greeting_msg:
+        intent = "conversation_greeting"
+    elif is_capability_msg:
+        intent = "conversation_capabilities"
+    elif is_impact_of_delete:
         intent = "record_impact_query"
     elif is_delete_or_archive:
         intent = "record_action_stage"
@@ -306,6 +365,8 @@ def _understand_intent(state: AgentState) -> AgentState:
         intent = "general_graph_search"
 
     plan_steps_map = {
+        "conversation_greeting": ["conversational_response"],
+        "conversation_capabilities": ["platform_capabilities_response"],
         "clarification_needed": ["clarify_ambiguous_reference"],
         "record_list": ["list_workspace_records"],
         "record_impact_query": ["resolve_target_scope", "analyze_deletion_impact"],
@@ -349,7 +410,10 @@ def _understand_intent(state: AgentState) -> AgentState:
         "severity_filter": severity_filter,
         "needs_clarification": needs_clarification,
         "clarification_question": clarification_question,
+        "error_category": "ambiguous_query" if needs_clarification else None,
         "plan": plan,
+        "graph_paths": [],
+        "version_comparison": [],
         "pending_action": None,
         "steps": steps,
         "cypher_queries": [],
@@ -371,22 +435,79 @@ def _run_deterministic_investigation(state: AgentState, client: RelateClient) ->
     question = state["question"]
 
     steps = list(state.get("steps") or [])
+    for p_step in state.get("plan") or []:
+        steps.append({
+            "step": f"Planned: {p_step}",
+            "tool": p_step,
+            "summary": f"Queued '{p_step}' in LangGraph execution plan.",
+            "cypher": None,
+            "status": "planned",
+            "stage": "planned",
+        })
     cyphers: List[str] = list(state.get("cypher_queries") or [])
     node_ids: Set[str] = set()
     edge_ids: Set[str] = set()
     evidence: List[Dict[str, Any]] = []
+    graph_paths: List[Dict[str, Any]] = []
+    version_comparison: List[Dict[str, Any]] = []
+    error_category: Optional[str] = None
     findings: Dict[str, Any] = {"intent": intent}
 
-    def add_step(step_name: str, tool_name: str, summary: str, cypher: Optional[str] = None) -> None:
-        steps.append({"step": step_name, "tool": tool_name, "summary": summary, "cypher": cypher})
+    def add_step(
+        step_name: str,
+        tool_name: str,
+        summary: str,
+        cypher: Optional[str] = None,
+        *,
+        status: str = "succeeded",
+        duration_ms: Optional[int] = None,
+        error: Optional[str] = None,
+    ) -> None:
+        steps.append({
+            "step": step_name,
+            "tool": tool_name,
+            "summary": summary,
+            "cypher": cypher,
+            "status": status,
+            "stage": "executed",
+            "duration_ms": duration_ms,
+            "error": error,
+        })
         if cypher and cypher not in cyphers:
             cyphers.append(cypher)
 
-    if intent == "clarification_needed":
+    if intent == "conversation_greeting":
+        steps.append(
+            {
+                "step": "Conversational Reply",
+                "tool": "conversational_router",
+                "summary": "Handled casual greeting without unnecessary Relate graph queries.",
+                "cypher": None,
+                "status": "succeeded",
+                "stage": "executed",
+            }
+        )
+        findings["question_lower"] = state["question"].strip().lower()
+
+    elif intent == "conversation_capabilities":
+        steps.append(
+            {
+                "step": "Platform Capabilities Summary",
+                "tool": "conversational_router",
+                "summary": "Provided PlantGraph AI capabilities and workflow guidance without hitting Relate.",
+                "cypher": None,
+                "status": "succeeded",
+                "stage": "executed",
+            }
+        )
+        findings["question_lower"] = state["question"].strip().lower()
+
+    elif intent == "clarification_needed":
         findings["clarification_question"] = state.get("clarification_question")
 
     elif intent == "compare_versions":
         docs_list = state.get("mentioned_documents") or []
+        t0 = time.monotonic()
         comp_res = compare_document_versions(
             equipment_id=tags[0] if tags else None,
             filename=docs_list[0] if docs_list and not tags else None,
@@ -398,12 +519,14 @@ def _run_deterministic_investigation(state: AgentState, client: RelateClient) ->
             "compare_document_versions",
             f"Compared specification versions in Relate ({len(comp_res['comparisons'])} entry/entries across {len(comp_res['documents'])} document(s)).",
             comp_res["cypher"],
+            duration_ms=int((time.monotonic() - t0) * 1000),
         )
         distinct_multi_eq = sorted(
             {c["equipment_id"] for c in comp_res["comparisons"] if c.get("previous_version") is not None}
         )
         if not tags and not docs_list and len(distinct_multi_eq) > 1:
             findings["needs_clarification"] = True
+            error_category = "ambiguous_query"
             findings["clarification_question"] = (
                 f"Multiple equipment items have multiple specification versions ({', '.join(distinct_multi_eq)}). "
                 "Which equipment tag or datasheet would you like me to compare?"
@@ -411,6 +534,13 @@ def _run_deterministic_investigation(state: AgentState, client: RelateClient) ->
         else:
             findings["comparisons"] = comp_res["comparisons"]
             findings["documents"] = comp_res["documents"]
+            findings["insufficient_history"] = comp_res.get("insufficient_history", False)
+            findings["missing_metadata"] = comp_res.get("missing_metadata") or []
+            version_comparison = list(comp_res["comparisons"])
+            if comp_res.get("insufficient_history"):
+                error_category = "incomplete_history"
+            elif any(c.get("change_type") == "conflicting" for c in comp_res["comparisons"]):
+                error_category = "conflicting_specs"
             for c in comp_res["comparisons"]:
                 if c.get("equipment_id"):
                     node_ids.add(c["equipment_id"])
@@ -425,6 +555,13 @@ def _run_deterministic_investigation(state: AgentState, client: RelateClient) ->
                             else f"v{c.get('latest_version')}: {c.get('latest_value')}"
                         ),
                         "source_document": c.get("latest_source"),
+                        "page": c.get("page"),
+                        "confidence_tier": "verified_graph" if c.get("change_type") != "conflicting" else "unverified",
+                        "equipment_tag": c.get("equipment_id"),
+                        "property_name": c.get("spec_key"),
+                        "value": str(c.get("latest_value") or ""),
+                        "revision": c.get("latest_version"),
+                        "verification_status": str(c.get("latest_status") or "active"),
                     }
                 )
 
@@ -517,6 +654,17 @@ def _run_deterministic_investigation(state: AgentState, client: RelateClient) ->
         if path_res["found"]:
             node_ids.update(path_res["node_ids"])
             edge_ids.update(path_res["edge_ids"])
+            path_text = " -> ".join(
+                f"{s['from']} -[{s['type']}" + (f" ({s['line_tag']})" if s.get("line_tag") else "") + f"]-> {s['to']}"
+                for s in path_res.get("steps", [])
+            )
+            graph_paths.append({
+                "start": src_id,
+                "end": dst_id,
+                "path_text": path_text,
+                "nodes": path_res["node_ids"],
+                "steps": path_res.get("steps", []),
+            })
             for s in path_res["steps"]:
                 evidence.append(
                     {
@@ -525,6 +673,8 @@ def _run_deterministic_investigation(state: AgentState, client: RelateClient) ->
                         "title": f"{s['from']} -[{s['type']}]-> {s['to']}",
                         "detail": s.get("evidence") or (f"Line {s['line_tag']}" if s.get("line_tag") else s["type"]),
                         "source_document": "relationships.csv",
+                        "confidence_tier": "verified_graph",
+                        "equipment_tag": s["from"],
                     }
                 )
             maint_res = maintenance_lookup(equipment_ids=path_res["node_ids"], client=client, workspace_id=ws_id)
@@ -535,6 +685,8 @@ def _run_deterministic_investigation(state: AgentState, client: RelateClient) ->
                 maint_res["cypher"],
             )
             findings["maintenance"] = maint_res["results"]
+        else:
+            error_category = "no_records"
         findings["path"] = path_res
         findings["missing_tags"] = [
             tid for tid, res in ((src_id, src_res), (dst_id, dst_res)) if not res["results"]
@@ -573,6 +725,19 @@ def _run_deterministic_investigation(state: AgentState, client: RelateClient) ->
                         edge_ids.add(pr["edge_key"])
                 for nid in item.get("path_node_ids") or []:
                     node_ids.add(nid)
+                p_nodes = item.get("path_node_ids") or []
+                if p_nodes:
+                    rel_chain = " -> ".join(
+                        f"{pr.get('type')}" + (f" ({pr['line_tag']})" if pr.get("line_tag") else "")
+                        for pr in (item.get("path_rels") or [])
+                    )
+                    graph_paths.append({
+                        "start": anchor_id,
+                        "end": cid,
+                        "path_text": f"{' -> '.join(p_nodes)} [{rel_chain}]",
+                        "nodes": p_nodes,
+                        "steps": item.get("path_rels") or [],
+                    })
             affected_ids = list(dict.fromkeys(affected_ids))
 
             maint = maintenance_lookup(equipment_ids=affected_ids, client=client, workspace_id=ws_id)
@@ -800,7 +965,21 @@ def _run_deterministic_investigation(state: AgentState, client: RelateClient) ->
             connected_ids = [row["connected_id"] for row in connected]
             for row in connected:
                 node_ids.update(row.get("path_node_ids") or [row["connected_id"]])
-                for rel in row.get("path_rels") or []:
+                p_nodes = row.get("path_node_ids") or [anchor_id, row["connected_id"]]
+                p_rels = row.get("path_rels") or []
+                if p_nodes:
+                    rel_labels = " -> ".join(
+                        f"{r.get('type')}" + (f" ({r['line_tag']})" if r.get("line_tag") else "")
+                        for r in p_rels
+                    )
+                    graph_paths.append({
+                        "start": anchor_id,
+                        "end": row["connected_id"],
+                        "path_text": f"{' -> '.join(p_nodes)}" + (f" [{rel_labels}]" if rel_labels else ""),
+                        "nodes": p_nodes,
+                        "steps": p_rels,
+                    })
+                for rel in p_rels:
                     if rel.get("edge_key"):
                         edge_ids.add(rel["edge_key"])
                     evidence.append(
@@ -1065,38 +1244,50 @@ def _run_deterministic_investigation(state: AgentState, client: RelateClient) ->
                 )
 
     else:
-        search_term = target_type or question
+        search_term = target_type or (tags[0] if tags else question)
         eq_res = equipment_lookup(search_term, client, workspace_id=ws_id)
         if not eq_res["results"]:
-            ws_inv_clause = "{workspace_id: $workspace_id}" if ws_id else ""
-            inv_query = f"MATCH (e:Equipment {ws_inv_clause}) RETURN e.id AS id, e.name AS name, e.equipment_type AS equipment_type, e.location AS location, e.status AS status ORDER BY e.id"
-            all_eq = relate_graph_query(inv_query, {}, client, workspace_id=ws_id)
-            add_step(
-                "Graph Inventory Query",
-                "relate_graph_query",
-                f"Queried Relate for '{search_term}' (0 exact matches); retrieved {len(all_eq['results'])} workspace equipment items.",
-                all_eq["cypher"],
-            )
-            findings["equipment"] = all_eq["results"]
-            findings["exact_match_found"] = False
-            chunk_res = hybrid_document_search(query=question, client=client, workspace_id=ws_id)
-            add_step(
-                "Hybrid Document Chunk Search",
-                "hybrid_document_search",
-                f"Ran hybrid document search over workspace text chunks; found {len(chunk_res['results'])} relevant snippet(s).",
-                chunk_res["cypher"],
-            )
-            findings["document_chunks"] = chunk_res["results"]
-            for ch in chunk_res["results"]:
-                evidence.append(
-                    {
-                        "type": "document_chunk",
-                        "id": f"{ch['document_id']}-c{ch['chunk_index']}",
-                        "title": f"{ch['filename']} ({ch['document_type']}, chunk {ch['chunk_index']})",
-                        "detail": ch["snippet"],
-                        "source_document": ch["filename"],
-                    }
+            if tags:
+                # Specific tag queried with no match — never dump entire workspace inventory
+                add_step(
+                    "Equipment Lookup",
+                    "equipment_lookup",
+                    f"Looked up '{tags[0]}' in Relate (0 matching records).",
+                    eq_res["cypher"],
                 )
+                findings["equipment"] = []
+                findings["exact_match_found"] = False
+                error_category = "no_records_found"
+            else:
+                ws_inv_clause = "{workspace_id: $workspace_id}" if ws_id else ""
+                inv_query = f"MATCH (e:Equipment {ws_inv_clause}) RETURN e.id AS id, e.name AS name, e.equipment_type AS equipment_type, e.location AS location, e.status AS status ORDER BY e.id"
+                all_eq = relate_graph_query(inv_query, {}, client, workspace_id=ws_id)
+                add_step(
+                    "Graph Inventory Query",
+                    "relate_graph_query",
+                    f"Queried Relate for '{search_term}' (0 exact matches); retrieved {len(all_eq['results'])} workspace equipment items.",
+                    all_eq["cypher"],
+                )
+                findings["equipment"] = all_eq["results"]
+                findings["exact_match_found"] = False
+                chunk_res = hybrid_document_search(query=question, client=client, workspace_id=ws_id)
+                add_step(
+                    "Hybrid Document Chunk Search",
+                    "hybrid_document_search",
+                    f"Ran hybrid document search over workspace text chunks; found {len(chunk_res['results'])} relevant snippet(s).",
+                    chunk_res["cypher"],
+                )
+                findings["document_chunks"] = chunk_res["results"]
+                for ch in chunk_res["results"]:
+                    evidence.append(
+                        {
+                            "type": "document_chunk",
+                            "id": f"{ch['document_id']}-c{ch['chunk_index']}",
+                            "title": f"{ch['filename']} ({ch['document_type']}, chunk {ch['chunk_index']})",
+                            "detail": ch["snippet"],
+                            "source_document": ch["filename"],
+                        }
+                    )
         else:
             add_step(
                 "Equipment Lookup",
@@ -1117,12 +1308,27 @@ def _run_deterministic_investigation(state: AgentState, client: RelateClient) ->
             )
             findings["maintenance"] = maint["results"]
 
+    if (
+        error_category is None
+        and not evidence
+        and intent not in ("conversation_greeting", "conversation_capabilities", "graph_stats", "clarification_needed")
+    ):
+        has_any_data = any(
+            bool(findings.get(k))
+            for k in ("equipment", "maintenance", "hazop", "inspections", "connections", "connected", "paths", "comparisons", "documents", "document_chunks", "pumps")
+        )
+        if not has_any_data:
+            error_category = "no_records_found"
+
     return {
         "steps": steps,
         "cypher_queries": cyphers,
         "highlighted_node_ids": sorted(node_ids),
         "highlighted_edge_ids": sorted(edge_ids),
         "evidence": evidence,
+        "graph_paths": graph_paths,
+        "version_comparison": version_comparison,
+        "error_category": error_category,
         "findings": findings,
     }
 
@@ -1132,6 +1338,37 @@ def _compose_deterministic_answer(state: AgentState) -> str:
     findings = state.get("findings") or {}
     tags = state.get("mentioned_tags") or []
 
+    if intent == "conversation_greeting":
+        ql = str(findings.get("question_lower") or state.get("question", "")).lower()
+        if "how are you" in ql or "how r u" in ql:
+            return "I'm doing great and ready to assist! How can I help you explore your industrial plant data or Relate knowledge graph today?"
+        if "thank" in ql or "thx" in ql:
+            return "You're welcome! Ask anytime if you want to trace equipment paths, check maintenance issues, or inspect engineering documents."
+        if "hello" in ql:
+            return "Hello! Welcome to **PlantGraph AI**. What would you like to explore in your plant knowledge graph?"
+        return "Hey! Welcome to **PlantGraph AI**. How can I help you with your industrial plant data today?"
+
+    if intent == "conversation_capabilities":
+        ql = str(findings.get("question_lower") or state.get("question", "")).lower()
+        if "help" in ql or "how do i use" in ql or "how to use" in ql or "how does this work" in ql:
+            return (
+                "### How to Use PlantGraph AI\n\n"
+                "1. **Upload Engineering Documents**: Open **Document Ingestion** (single file with HITL review) or **Batch Review** (bulk multi-file upload with 6-dimension AI review) for PDFs, P&IDs, datasheets, maintenance reports, HAZOPs, DOCX, XLSX, CSV, DXF, and SVG files.\n"
+                "2. **Explore the Knowledge Graph**: Use **Graph Explorer** in **2D View** (React Flow) or **3D View** (Three.js) to inspect equipment topology, maintenance alerts, and provenance.\n"
+                "3. **Ask Natural-Language Questions Here**: Try:\n"
+                "   - *\"Show me all pumps.\"*\n"
+                "   - *\"Find all pumps connected to Tank T-101 and identify which pumps have maintenance issues.\"*\n"
+                "   - *\"Show HAZOP hazards for P-101\"*\n"
+                "   - *\"Compare the previous datasheet with the latest one.\"*"
+            )
+        return (
+            "### What PlantGraph AI Can Do\n\n"
+            "- **Equipment & Topology Discovery**: Find tanks, pumps, valves, filters, pipelines, and trace multi-hop upstream/downstream paths in **Relate**.\n"
+            "- **Maintenance, Inspection & HAZOP Intelligence**: Surface active faults, severity levels, inspection defects, deviations, and safety safeguards backed by source documents and page citations.\n"
+            "- **Document Version Comparison**: Compare datasheet revisions (`Changed`, `Added`, `Removed`, `Conflicting`) cleanly without overwriting historical values.\n"
+            "- **Failure Impact & Safe Record Governance**: Analyze failure blast radius across connected systems and safely preview impact before archiving or deleting records."
+        )
+
     if intent == "clarification_needed":
         return findings.get("clarification_question") or "Could you clarify which equipment or document you are referring to?"
 
@@ -1140,26 +1377,53 @@ def _compose_deterministic_answer(state: AgentState) -> str:
             return findings.get("clarification_question") or "Which equipment datasheet would you like me to compare?"
         comps = findings.get("comparisons") or []
         docs = findings.get("documents") or []
+        missing_meta = findings.get("missing_metadata") or []
+        insufficient = bool(findings.get("insufficient_history"))
         if not comps:
+            lines = ["### Document Version Comparison"]
             if len(docs) >= 2:
-                lines = ["No multi-version parameter conflicts were found on `EngineeringSpecification` nodes, but these document revisions exist:"]
+                lines.append("A reliable specification comparison could not be established automatically because multi-revision parameter history is incomplete.")
+                lines.append("\n**Document Metadata Found in Relate:**")
                 for d in docs[:6]:
-                    lines.append(f"- **{d['filename']}** (`{d['document_type']}`, status: {d.get('processing_status')}, ingested: {d.get('ingested_at')})")
-                return "\n".join(lines)
-            return "No multiple specification versions were found to compare in your Relate workspace."
-        lines = [f"Comparison across specification versions in Relate ({len(comps)} parameter(s)):"]
-        for c in comps:
-            if c.get("previous_version") is not None:
-                diff_label = "**CHANGED**" if c.get("changed") else "unchanged"
-                lines.append(
-                    f"- **{c['equipment_id']} · `{c['spec_key']}`** ({diff_label}): "
-                    f"v{c['previous_version']} (`{c['previous_source']}`, {c.get('previous_status')}): **{c['previous_value']}** "
-                    f"→ v{c['latest_version']} (`{c['latest_source']}`, {c.get('latest_status')}): **{c['latest_value']}**"
-                )
+                    lines.append(
+                        f"- **{d['filename']}** (ID: `{d.get('document_id')}`, Type: `{d['document_type']}`, "
+                        f"Version: `v{d.get('document_version') or 1}`, Uploaded: `{d.get('ingested_at')}`)"
+                    )
             else:
-                lines.append(
-                    f"- **{c['equipment_id']} · `{c['spec_key']}`**: v{c['latest_version']} (`{c['latest_source']}`): **{c['latest_value']}** (single version recorded)"
-                )
+                lines.append("No multiple specification versions were found to compare in your Relate workspace.")
+            if missing_meta:
+                lines.append("\n**Missing Information / Limitations:** " + " ".join(missing_meta))
+            return "\n".join(lines)
+
+        lines = [
+            "### Document Version Comparison",
+            f"**Direct Answer:** Compared **{len(comps)}** specification parameter(s) from verified Relate revision history.",
+            "",
+            "| Equipment | Parameter | Previous | Latest | Change |",
+            "|---|---|---|---|---|",
+        ]
+        sources: List[str] = []
+        for c in comps:
+            prev_cell = (
+                f"v{c['previous_version']}: {c['previous_value']} (`{c.get('previous_source') or 'N/A'}`)"
+                if c.get("previous_version") is not None and c.get("previous_value") is not None
+                else "— (absent)"
+            )
+            latest_cell = (
+                f"v{c['latest_version']}: {c['latest_value']} (`{c.get('latest_source') or 'N/A'}`)"
+                if c.get("latest_value") is not None
+                else "— (removed)"
+            )
+            ctype = str(c.get("change_type") or ("changed" if c.get("changed") else "unchanged")).upper()
+            lines.append(f"| `{c['equipment_id']}` | `{c['spec_key']}` | {prev_cell} | {latest_cell} | **{ctype}** |")
+            if c.get("previous_source"):
+                sources.append(f"`{c['previous_source']}` (v{c.get('previous_version')})")
+            if c.get("latest_source"):
+                sources.append(f"`{c['latest_source']}` (v{c.get('latest_version')})")
+        if sources:
+            lines.append("\n**Supporting Sources:** " + ", ".join(dict.fromkeys(sources)))
+        if insufficient or missing_meta:
+            lines.append("\n**Missing Revision Metadata / Limitations:** " + (" ".join(missing_meta) or "Only single-version specs exist for one or more entries."))
         return "\n".join(lines)
 
     if intent == "graph_stats":
@@ -1219,7 +1483,7 @@ def _compose_deterministic_answer(state: AgentState) -> str:
             )
 
         lines = [
-            f"Based on the Relate knowledge graph, **{len(connected)}** {state.get('target_type', 'equipment').lower()}(s) are connected to **{anchor['id']} ({anchor['name']})**:"
+            f"Based on the Relate knowledge graph, **{len(connected)}** {(state.get('target_type') or 'equipment').lower()}(s) are connected to **{anchor['id']} ({anchor['name']})**:"
         ]
         for row in connected:
             cid = row["connected_id"]
@@ -1779,7 +2043,6 @@ def _run_llm_agent_investigation(state: AgentState, client: RelateClient) -> Opt
         lc_relate_graph_query,
     ]
     tool_map = {t.name: t for t in tools}
-    llm_with_tools = llm.bind_tools(tools)
 
     recalled = state.get("recalled_memories") or []
     mem_context = ""
@@ -1787,43 +2050,69 @@ def _run_llm_agent_investigation(state: AgentState, client: RelateClient) -> Opt
         mem_lines = [f"- [{m['category']}] {m['summary']}" for m in recalled[:4]]
         mem_context = "\n\nPrior engineering memories recalled for this workspace:\n" + "\n".join(mem_lines)
 
-    system_msg = SystemMessage(
-        content=(
-            "You are PlantGraph AI, an industrial engineering graph investigator backed by Relate. "
-            "Always query Relate tools before answering. Never invent equipment, relationships, HAZOP safeguards, or maintenance records. "
-            "Resolve pronouns using the conversation history. If a request is ambiguous without a target in context, ask a concise clarifying question. "
-            "For failure/impact questions, explicitly separate verified graph connections from potential consequences requiring engineer review. "
-            "If information is missing from the graph, explicitly say what is missing. "
-            "Cite exact record IDs, severity, status, page numbers, and source documents."
-            + mem_context
-        )
+    system_prompt = (
+        "You are PlantGraph AI, an industrial engineering graph investigator backed by Relate. "
+        "Always query Relate tools before answering. Never invent equipment, relationships, HAZOP safeguards, or maintenance records. "
+        "Resolve pronouns using the conversation history. If a request is ambiguous without a target in context, ask a concise clarifying question. "
+        "For failure/impact questions, explicitly separate verified graph connections from potential consequences requiring engineer review. "
+        "If information is missing from the graph, explicitly say what is missing. "
+        "Cite exact record IDs, severity, status, page numbers, and source documents."
+        + mem_context
     )
-    messages: List[Any] = [system_msg]
-    for pm in (state.get("messages") or [])[-6:]:
-        if pm.get("role") == "user":
-            messages.append(HumanMessage(content=str(pm.get("content") or "")))
-        elif pm.get("role") == "assistant":
-            messages.append(AIMessage(content=str(pm.get("content") or "")))
-    messages.append(HumanMessage(content=state["question"]))
 
-    for _ in range(5):
-        ai_msg = llm_with_tools.invoke(messages)
-        messages.append(ai_msg)
-        if not getattr(ai_msg, "tool_calls", None):
-            break
-        from langchain_core.messages import ToolMessage
+    if isinstance(llm, GeminiLangGraphClient):
+        is_casual = state.get("intent") in ("conversation_greeting", "conversation_capabilities")
+        active_tools = [] if is_casual else tools
+        conv_prompt = (
+            "You are PlantGraph AI, a friendly industrial engineering assistant backed by Relate Knowledge Graph, Document Ingestion, Batch Review, and 2D/3D Graph Exploration. "
+            "Respond naturally, clearly, and concisely to the user's greeting or help question."
+            if is_casual
+            else system_prompt
+        )
+        final_text = llm.invoke_with_tools(
+            system_prompt=conv_prompt,
+            history_messages=list(state.get("messages") or []),
+            question=state["question"],
+            tools=active_tools,
+            max_turns=1 if is_casual else 6,
+        )
+        mode_label = f"gemini:{llm.model}"
+    else:
+        llm_with_tools = llm.bind_tools(tools)
+        messages: List[Any] = [SystemMessage(content=system_prompt)]
+        for pm in (state.get("messages") or [])[-6:]:
+            if pm.get("role") == "user":
+                messages.append(HumanMessage(content=str(pm.get("content") or "")))
+            elif pm.get("role") == "assistant":
+                messages.append(AIMessage(content=str(pm.get("content") or "")))
+        messages.append(HumanMessage(content=state["question"]))
 
-        for tc in ai_msg.tool_calls:
-            fn = tool_map.get(tc["name"])
-            output = fn.invoke(tc["args"]) if fn else json.dumps({"error": "Unknown tool"})
-            messages.append(ToolMessage(content=str(output), tool_call_id=tc["id"]))
+        for _ in range(5):
+            try:
+                ai_msg = llm_with_tools.invoke(messages)
+            except Exception as exc:
+                raise classify_provider_exception(
+                    exc,
+                    secret=settings.openai_api_key,
+                    provider="openai",
+                ) from exc
+            messages.append(ai_msg)
+            if not getattr(ai_msg, "tool_calls", None):
+                break
+            from langchain_core.messages import ToolMessage
 
-    final_text = str(messages[-1].content) if messages else ""
-    if not final_text.strip():
-        return None
+            for tc in ai_msg.tool_calls:
+                fn = tool_map.get(tc["name"])
+                output = fn.invoke(tc["args"]) if fn else json.dumps({"error": "Unknown tool"})
+                messages.append(ToolMessage(content=str(output), tool_call_id=tc["id"]))
+
+        final_text = str(messages[-1].content) if messages else ""
+        if not final_text.strip():
+            raise LLMProviderError("malformed_response", "OpenAI returned an empty final response.")
+        mode_label = "llm"
 
     return {
-        "mode": "llm",
+        "mode": mode_label,
         "steps": collected_steps,
         "cypher_queries": list(dict.fromkeys(collected_cyphers)),
         "highlighted_node_ids": sorted(node_ids),
@@ -2033,7 +2322,8 @@ def build_plantgraph_agent(
                 "recalled_memories": [],
             }
 
-        if ws_id and u_id:
+        is_casual_intent = state.get("intent") in ("conversation_greeting", "conversation_capabilities")
+        if ws_id and u_id and not is_casual_intent:
             try:
                 recalled = retrieve_relevant_memories(
                     workspace_id=ws_id,
@@ -2057,19 +2347,74 @@ def build_plantgraph_agent(
                 )
                 working_state = {**state, "steps": updated_steps, "recalled_memories": recalled}
 
+        provider_error_notice: Optional[LLMProviderError] = None
         if _has_llm_configured():
             try:
                 llm_res = _run_llm_agent_investigation(working_state, client)
                 if llm_res is not None:
                     llm_res["recalled_memories"] = recalled
                     return llm_res
+            except LLMProviderError as exc:
+                provider_error_notice = exc
+                logger.warning("LLM provider %s error (%s): %s", get_active_provider(), exc.category, exc.user_message)
             except Exception as exc:
-                logger.warning("LLM agent execution failed, falling back to deterministic Relate workflow: %s", exc)
+                provider_error_notice = classify_provider_exception(
+                    exc,
+                    secret=settings.gemini_api_key or settings.openai_api_key,
+                    provider=get_active_provider(),
+                )
+                logger.warning("LLM agent execution failed (%s): %s", provider_error_notice.category, provider_error_notice.user_message)
 
-        det = _run_deterministic_investigation(working_state, client)
-        det["mode"] = "deterministic_fallback"
-        det["recalled_memories"] = recalled
-        return det
+        try:
+            det = _run_deterministic_investigation(working_state, client)
+            det["mode"] = "deterministic_fallback"
+            det["recalled_memories"] = recalled
+            if provider_error_notice is not None:
+                det_steps = list(det.get("steps") or [])
+                det_steps.insert(
+                    0,
+                    {
+                        "step": f"{get_active_provider().title()} LLM Fallback",
+                        "tool": f"{get_active_provider()}_llm",
+                        "summary": provider_error_notice.user_message,
+                        "cypher": None,
+                        "status": "failed",
+                        "stage": "executed",
+                        "error": provider_error_notice.user_message,
+                    },
+                )
+                det["steps"] = det_steps
+                if det.get("error_category") is None:
+                    det["error_category"] = provider_error_notice.category
+                det_answer = _compose_deterministic_answer({**working_state, **det})
+                det["answer"] = (
+                    f"> **AI Provider Notice ({provider_error_notice.category}):** {provider_error_notice.user_message} "
+                    "Answered safely using verified Relate graph tools.\n\n"
+                    + det_answer
+                )
+            return det
+        except Exception as exc:
+            logger.exception("Deterministic Relate investigation failed: %s", exc)
+            err_steps = list(working_state.get("steps") or [])
+            err_steps.append({
+                "step": "Relate Investigation Execution",
+                "tool": "relate_graph_query",
+                "summary": f"Execution failed: {exc}",
+                "cypher": None,
+                "status": "failed",
+                "stage": "executed",
+                "error": str(exc),
+            })
+            return {
+                "mode": "deterministic_fallback",
+                "steps": err_steps,
+                "error_category": "tool_failure",
+                "highlighted_node_ids": [],
+                "highlighted_edge_ids": [],
+                "evidence": [],
+                "answer": f"A Relate database or tool execution failure occurred: {exc}. Please verify database availability and retry.",
+                "recalled_memories": recalled,
+            }
 
     def verify_and_answer_node(state: AgentState) -> AgentState:
         deduped_evidence: List[Dict[str, Any]] = []
@@ -2078,6 +2423,10 @@ def build_plantgraph_agent(
             key = f"{ev.get('type')}:{ev.get('id')}"
             if key not in seen_keys:
                 seen_keys.add(key)
+                if "confidence_tier" not in ev:
+                    ev["confidence_tier"] = "extracted_document" if ev.get("type") == "document_chunk" else "verified_graph"
+                if "verification_status" not in ev:
+                    ev["verification_status"] = "unverified_excerpt" if ev.get("type") == "document_chunk" else "verified"
                 deduped_evidence.append(ev)
 
         steps = list(state.get("steps") or [])
@@ -2091,18 +2440,22 @@ def build_plantgraph_agent(
                     f"{len(state.get('highlighted_edge_ids') or [])} relationship(s)."
                 ),
                 "cypher": None,
+                "status": "succeeded",
+                "stage": "executed",
             }
         )
 
-        answer = state.get("answer")
+        answer = str(state.get("answer") or "").strip()
         if not answer:
-            answer = _compose_deterministic_answer(state)
+            answer = (_compose_deterministic_answer(state) or "").strip()
             recalled = state.get("recalled_memories") or []
-            if recalled and not state.get("needs_clarification"):
+            if recalled and not state.get("needs_clarification") and state.get("intent") not in ("conversation_greeting", "conversation_capabilities"):
                 mem_bullets = "\n".join(
                     f"- [{m['category'].upper()}] {m['summary']}" for m in recalled[:3]
                 )
                 answer = f"{answer}\n\n**Recalled Prior Engineering Notes (Agent Memory Graph):**\n{mem_bullets}"
+        if not answer:
+            answer = "I processed your message, but no matching records or details were found. Ask about specific equipment tags (such as `P-101` or `T-101`), maintenance records, or type `Help me`."
 
         now = datetime.now(timezone.utc).isoformat()
         messages = list(state.get("messages") or [])
@@ -2132,6 +2485,9 @@ def build_plantgraph_agent(
             "steps": steps,
             "answer": answer,
             "messages": messages,
+            "graph_paths": state.get("graph_paths") or [],
+            "version_comparison": state.get("version_comparison") or [],
+            "error_category": state.get("error_category"),
             "pending_action": state.get("pending_action"),
             "needs_clarification": bool(state.get("needs_clarification") or (state.get("findings") or {}).get("needs_clarification")),
         }
@@ -2180,13 +2536,17 @@ def run_agent_query(
     }
     result = app.invoke(initial_state, config=invoke_config) if invoke_config else app.invoke(initial_state)
 
-    if workspace_id and user_id:
+    final_answer = str(result.get("answer") or "").strip()
+    if not final_answer:
+        final_answer = "I processed your request, but could not generate a complete response. Please try again or specify an equipment tag."
+
+    if workspace_id and user_id and result.get("intent") not in ("conversation_greeting", "conversation_capabilities"):
         try:
             extract_memorable_facts(
                 workspace_id=workspace_id,
                 user_id=user_id,
                 question=question,
-                answer=result["answer"],
+                answer=final_answer,
                 mentioned_tags=result.get("mentioned_tags") or [],
                 evidence=result.get("evidence") or [],
                 thread_id=active_thread_id,
@@ -2195,23 +2555,33 @@ def run_agent_query(
         except Exception as exc:
             logger.warning("Agent memory extraction failed: %s", exc)
 
-    graph_context = get_full_graph(
-        client,
-        include_documents=False,
-        include_maintenance=True,
-        include_safety=True,
-        workspace_id=workspace_id,
-    )
+    try:
+        graph_context = get_full_graph(
+            client,
+            include_documents=False,
+            include_maintenance=True,
+            include_safety=True,
+            workspace_id=workspace_id,
+        )
+    except Exception as exc:
+        if result.get("intent") in ("conversation_greeting", "conversation_capabilities"):
+            logger.warning("Skipping graph_context on casual conversation turn: %s", exc)
+            graph_context = None
+        else:
+            raise
     msg_list = result.get("messages") or []
 
     return AgentQueryResponse(
         question=question,
-        answer=result["answer"],
+        answer=final_answer,
         thread_id=active_thread_id,
         conversation_turns=max(1, len(msg_list) // 2),
         mode=result.get("mode", "deterministic_fallback"),
         needs_clarification=bool(result.get("needs_clarification")),
+        error_category=result.get("error_category"),
         plan=result.get("plan") or [],
+        graph_paths=result.get("graph_paths") or [],
+        version_comparison=result.get("version_comparison") or [],
         pending_action=PendingActionPreview(**result["pending_action"]) if result.get("pending_action") else None,
         steps=[AgentStep(**s) for s in (result.get("steps") or [])],
         cypher_queries=result.get("cypher_queries") or [],

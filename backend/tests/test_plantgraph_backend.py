@@ -1669,3 +1669,792 @@ def test_edit4_nl_agent_and_records_manager_workflow(tmp_path: Path, monkeypatch
         assert len(audits) >= 6
         statuses = {a["status"] for a in audits}
         assert {"staged_preview", "cancelled", "executed"}.issubset(statuses)
+
+
+def test_edit5_batch_upload_ai_review_resume_and_bulk_approval(tmp_path: Path, monkeypatch):
+    from app.agent.checkpointing import _checkpointer_cache
+    from app.database.relate_client import relate_client as singleton_client
+    from app.services.batch_service import batch_manager
+
+    db_path = tmp_path / "e5_plantgraph.rl"
+    cp_path = tmp_path / "e5_checkpoints.db"
+    upload_dir = tmp_path / "e5_uploads"
+    monkeypatch.setattr(singleton_client, "db_path", db_path)
+    monkeypatch.setattr(settings, "relate_db_path", str(db_path))
+    monkeypatch.setattr(settings, "checkpoint_db_path", str(cp_path))
+    monkeypatch.setattr(settings, "upload_dir", str(upload_dir))
+    _checkpointer_cache.clear()
+
+    with TestClient(app) as client:
+        alice = client.post(
+            "/api/auth/register",
+            json={"email": "e5_alice@plant.io", "password": "password123", "full_name": "Alice E5"},
+        ).json()
+        bob = client.post(
+            "/api/auth/register",
+            json={"email": "e5_bob@plant.io", "password": "password123", "full_name": "Bob E5"},
+        ).json()
+        h_a = {"Authorization": f"Bearer {alice['access_token']}"}
+        h_b = {"Authorization": f"Bearer {bob['access_token']}"}
+
+        # 1. Create batch & upload 204 files (200 valid datasheets + 1 duplicate + 1 uncertain P&ID + 1 invalid ext + 1 empty)
+        create_res = client.post("/api/batches/create", headers=h_a)
+        assert create_res.status_code == 200
+        batch_id = create_res.json()["batch_id"]
+
+        files_chunk_1 = []
+        for idx in range(1, 105):
+            content = (
+                f"EQUIPMENT DATASHEET\n"
+                f"Equipment: P-{1000 + idx}\n"
+                f"Description: Process Pump {idx}\n"
+                f"Type: Pump\n"
+                f"Area: Unit {idx % 5 + 1}\n"
+                f"Design Pressure: {10 + (idx % 3)} bar\n"
+            ).encode("utf-8")
+            files_chunk_1.append(("files", (f"ds_p_{1000 + idx}.txt", content, "text/plain")))
+
+        files_chunk_2 = []
+        for idx in range(105, 201):
+            content = (
+                f"EQUIPMENT DATASHEET\n"
+                f"Equipment: P-{1000 + idx}\n"
+                f"Description: Process Pump {idx}\n"
+                f"Type: Pump\n"
+                f"Area: Unit {idx % 5 + 1}\n"
+                f"Design Pressure: {10 + (idx % 3)} bar\n"
+            ).encode("utf-8")
+            files_chunk_2.append(("files", (f"ds_p_{1000 + idx}.txt", content, "text/plain")))
+
+        # Exact duplicate of ds_p_1001.txt + uncertain prose + bad ext + empty file
+        dup_bytes = files_chunk_1[0][1][1]
+        files_chunk_2.append(("files", ("ds_p_1001_copy.txt", dup_bytes, "text/plain")))
+        files_chunk_2.append(("files", ("ambig_note.txt", b"General note mentioning Feed Pump 1001 slight vibration.", "text/plain")))
+        files_chunk_2.append(("files", ("bad_binary.exe", b"MZ\x90\x00", "application/octet-stream")))
+        files_chunk_2.append(("files", ("empty_doc.txt", b"", "text/plain")))
+
+        r1 = client.post(f"/api/batches/{batch_id}/files", headers=h_a, files=files_chunk_1)
+        assert r1.status_code == 200
+        r2 = client.post(f"/api/batches/{batch_id}/files", headers=h_a, files=files_chunk_2)
+        assert r2.status_code == 200
+
+        batch_manager.wait_for_batch(batch_id, timeout=45.0)
+        detail = client.get(f"/api/batches/{batch_id}", headers=h_a).json()
+        counts = detail["batch"]["counts"]
+        assert counts["total_uploaded"] == 204
+        assert counts["ready_for_approval"] == 200
+        assert counts["duplicates"] == 1
+        assert counts["needs_attention"] == 2  # duplicate + ambig_note.txt
+        assert counts["failed"] == 2  # bad_binary.exe + empty_doc.txt
+
+        # Cross-workspace isolation
+        assert client.get(f"/api/batches/{batch_id}", headers=h_b).status_code == 404
+
+        # 2. Retry failed only (does NOT reprocess the 200 eligible docs)
+        retry_res = client.post(f"/api/batches/{batch_id}/retry-failed", headers=h_a)
+        assert retry_res.status_code == 200 and retry_res.json()["retried_count"] == 2
+        batch_manager.wait_for_batch(batch_id, timeout=20.0)
+        detail_after_retry = client.get(f"/api/batches/{batch_id}", headers=h_a).json()
+        ready_docs = [d for d in detail_after_retry["documents"] if d["status"] == "Ready for Approval"]
+        assert all(d["retry_count"] == 0 for d in ready_docs)
+
+        # 3. Preview bulk approval (all_eligible excludes duplicates, uncertain, and failed)
+        prev = client.post(
+            f"/api/batches/{batch_id}/approve-preview",
+            headers=h_a,
+            json={"mode": "all_eligible"},
+        ).json()
+        assert prev["eligible_count"] == 200
+        assert prev["excluded_count"] == 4
+
+        # Require confirm=True
+        assert client.post(
+            f"/api/batches/{batch_id}/approve",
+            headers=h_a,
+            json={"mode": "all_eligible", "confirm": False},
+        ).status_code == 400
+
+        # Execute safe bulk approval for all 200 eligible docs -> persisted to Relate!
+        app_res = client.post(
+            f"/api/batches/{batch_id}/approve",
+            headers=h_a,
+            json={"mode": "all_eligible", "confirm": True},
+        )
+        assert app_res.status_code == 200
+        body = app_res.json()
+        assert body["approved_count"] == 200
+        assert body["failed_count"] == 0
+
+        # Verify persisted equipment & documents exist in Relate
+        eqs = client.get("/api/equipment", headers=h_a).json()
+        assert len(eqs) == 200
+        assert len(client.get("/api/equipment", headers=h_b).json()) == 0
+
+        # 4. Reject failed/duplicate docs with reason
+        needs_ids = [d["doc_record_id"] for d in detail_after_retry["documents"] if d["status"] == "Needs Attention"]
+        rej = client.post(
+            f"/api/batches/{batch_id}/reject",
+            headers=h_a,
+            json={"doc_record_ids": [needs_ids[0]], "reason": "Duplicate or ambiguous note"},
+        )
+        assert rej.status_code == 200 and rej.json()["rejected_count"] == 1
+
+
+def test_edit5_docx_drawing_ingestion_and_restart_recovery_idempotent(tmp_path: Path, monkeypatch):
+    import io
+    import zipfile
+
+    from app.agent.checkpointing import _checkpointer_cache
+    from app.database.relate_client import relate_client as singleton_client
+    from app.services.batch_service import batch_manager
+
+    db_path = tmp_path / "e5b_plantgraph.rl"
+    cp_path = tmp_path / "e5b_checkpoints.db"
+    upload_dir = tmp_path / "e5b_uploads"
+    monkeypatch.setattr(singleton_client, "db_path", db_path)
+    monkeypatch.setattr(settings, "relate_db_path", str(db_path))
+    monkeypatch.setattr(settings, "checkpoint_db_path", str(cp_path))
+    monkeypatch.setattr(settings, "upload_dir", str(upload_dir))
+    _checkpointer_cache.clear()
+
+    # Build valid minimal .docx archive and .dxf drawing
+    docx_buf = io.BytesIO()
+    with zipfile.ZipFile(docx_buf, "w") as zf:
+        zf.writestr(
+            "word/document.xml",
+            (
+                '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+                '<w:body><w:p><w:r><w:t>EQUIPMENT DATASHEET</w:t></w:r></w:p>'
+                '<w:p><w:r><w:t>Equipment: P-301</w:t></w:r></w:p>'
+                '<w:p><w:r><w:t>Description: Booster Feed Pump</w:t></w:r></w:p>'
+                '<w:p><w:r><w:t>Type: Pump</w:t></w:r></w:p>'
+                '<w:p><w:r><w:t>Design Pressure: 14 bar</w:t></w:r></w:p>'
+                '</w:body></w:document>'
+            ),
+        )
+    dxf_bytes = (
+        "0\nSECTION\n2\nENTITIES\n0\nTEXT\n1\nPIPING AND INSTRUMENTATION DIAGRAM T-301 -> P-301 LINE-301\n"
+        "0\nENDSEC\n0\nEOF\n"
+    ).encode("utf-8")
+
+    with TestClient(app) as client:
+        reg = client.post(
+            "/api/auth/register",
+            json={"email": "e5b@plant.io", "password": "password123", "full_name": "E5B Tester"},
+        ).json()
+        headers = {"Authorization": f"Bearer {reg['access_token']}"}
+
+        batch_id = client.post("/api/batches/create", headers=headers).json()["batch_id"]
+        res = client.post(
+            f"/api/batches/{batch_id}/files",
+            headers=headers,
+            files=[
+                ("files", ("p301_datasheet.docx", docx_buf.getvalue(), "application/vnd.openxmlformats-officedocument.wordprocessingml.document")),
+                ("files", ("pid_unit3.dxf", dxf_bytes, "application/dxf")),
+            ],
+        )
+        assert res.status_code == 200
+        batch_manager.wait_for_batch(batch_id, timeout=20.0)
+        detail = client.get(f"/api/batches/{batch_id}", headers=headers).json()
+        assert detail["batch"]["counts"]["total_uploaded"] == 2
+
+        docx_row = next(d for d in detail["documents"] if d["filename"] == "p301_datasheet.docx")
+        assert docx_row["document_type"] == "datasheet"
+        assert docx_row["entity_count"] >= 1
+
+        # Simulate interrupted server state in SQLite & run restart recovery
+        conn = batch_manager._connect()
+        try:
+            conn.execute(
+                "UPDATE batch_documents SET status = 'Processing' WHERE doc_record_id = ?",
+                (docx_row["doc_record_id"],),
+            )
+            conn.execute(
+                "UPDATE batch_jobs SET status = 'processing' WHERE batch_id = ?",
+                (batch_id,),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        recovered = batch_manager.recover_interrupted_batches()
+        assert recovered >= 1
+        batch_manager.wait_for_batch(batch_id, timeout=20.0)
+        recovered_detail = client.get(f"/api/batches/{batch_id}", headers=headers).json()
+        assert recovered_detail["batch"]["status"] in {"completed", "completed_with_errors"}
+
+        # Resolve any Needs Attention exception (e.g. .dxf drawing low confidence/uncertain rel) and approve idempotently
+        for doc in recovered_detail["documents"]:
+            if doc["status"] == "Needs Attention":
+                full_doc = client.get(
+                    f"/api/batches/{batch_id}/documents/{doc['doc_record_id']}",
+                    headers=headers,
+                ).json()
+                prev_payload = full_doc["preview"]
+                prev_payload["confirmed_document_type"] = prev_payload.get("document_type") or "pid"
+                for rel in prev_payload.get("relationships", []):
+                    rel["review_status"] = "verified"
+                    rel["approved"] = True
+                client.post(
+                    f"/api/batches/{batch_id}/documents/{doc['doc_record_id']}/resolve",
+                    headers=headers,
+                    json=prev_payload,
+                )
+
+        app1 = client.post(
+            f"/api/batches/{batch_id}/approve",
+            headers=headers,
+            json={"mode": "all_eligible", "confirm": True},
+        )
+        assert app1.status_code == 200 and app1.json()["approved_count"] >= 1
+
+        # Idempotent second approval must skip already-approved docs without creating duplicates
+        app2 = client.post(
+            f"/api/batches/{batch_id}/approve",
+            headers=headers,
+            json={"mode": "all_eligible", "confirm": True},
+        )
+        assert app2.status_code == 200
+        assert app2.json()["approved_count"] == 0
+        eqs = client.get("/api/equipment", headers=headers).json()
+        p301_matches = [e for e in eqs if e["id"] == "P-301"]
+        assert len(p301_matches) == 1
+
+
+def test_edit6_agent_response_quality_markdown_paths_tiers_and_steps(tmp_path: Path, monkeypatch):
+    from app.agent.checkpointing import _checkpointer_cache
+    from app.database.relate_client import relate_client as singleton_client
+    from app.services.plant_service import seed_demo_for_workspace
+
+    db_path = tmp_path / "e6a_plantgraph.rl"
+    cp_path = tmp_path / "e6a_checkpoints.db"
+    monkeypatch.setattr(singleton_client, "db_path", db_path)
+    monkeypatch.setattr(settings, "relate_db_path", str(db_path))
+    monkeypatch.setattr(settings, "checkpoint_db_path", str(cp_path))
+    monkeypatch.setattr(settings, "openai_api_key", "")
+    _checkpointer_cache.clear()
+
+    with TestClient(app) as client:
+        reg = client.post(
+            "/api/auth/register",
+            json={"email": "e6a@plant.io", "password": "password123", "full_name": "E6A Tester"},
+        ).json()
+        headers = {"Authorization": f"Bearer {reg['access_token']}"}
+        ws_id = reg["user"]["workspace_id"]
+
+        seed_demo_for_workspace(workspace_id=ws_id, client=singleton_client)
+
+        # 1. Path query returns real Relate path, tiered evidence, and status-tracked steps
+        res = client.post(
+            "/api/agent/query",
+            headers=headers,
+            json={"question": "Show the path between Tank T-101 and Filter F-101."},
+        )
+        assert res.status_code == 200
+        body = res.json()
+        assert body["error_category"] is None
+        assert len(body["graph_paths"]) >= 1
+        assert "T-101" in body["highlighted_node_ids"]
+        assert "F-101" in body["highlighted_node_ids"]
+        assert any(s.get("status") in {"succeeded", "executed", "planned"} for s in body["steps"])
+        assert any(ev.get("confidence_tier") in {"verified_graph", "extracted_document"} for ev in body["evidence"])
+
+        # 2. Missing entity returns clear no_records_found / missing info without dumping inventory
+        miss = client.post(
+            "/api/agent/query",
+            headers=headers,
+            json={"question": "Show equipment XYZ-999 maintenance"},
+        )
+        assert miss.status_code == 200
+        m_body = miss.json()
+        assert m_body["error_category"] in {"no_records_found", "insufficient_evidence"}
+        assert "T-101" not in m_body["highlighted_node_ids"]
+
+
+def test_edit6_document_version_comparison_and_same_revision_ambiguity(tmp_path: Path, monkeypatch):
+    from app.agent.checkpointing import _checkpointer_cache
+    from app.database.relate_client import relate_client as singleton_client
+
+    db_path = tmp_path / "e6b_plantgraph.rl"
+    cp_path = tmp_path / "e6b_checkpoints.db"
+    upload_dir = tmp_path / "e6b_uploads"
+    monkeypatch.setattr(singleton_client, "db_path", db_path)
+    monkeypatch.setattr(settings, "relate_db_path", str(db_path))
+    monkeypatch.setattr(settings, "checkpoint_db_path", str(cp_path))
+    monkeypatch.setattr(settings, "upload_dir", str(upload_dir))
+    monkeypatch.setattr(settings, "openai_api_key", "")
+    _checkpointer_cache.clear()
+
+    with TestClient(app) as client:
+        reg = client.post(
+            "/api/auth/register",
+            json={"email": "e6b@plant.io", "password": "password123", "full_name": "E6B Tester"},
+        ).json()
+        headers = {"Authorization": f"Bearer {reg['access_token']}"}
+
+        # Upload & confirm Rev A then Rev B for P-101
+        rev_a = (
+            "EQUIPMENT DATASHEET\n"
+            "Revision: Rev A\n"
+            "Equipment: P-101\n"
+            "Description: Main Feed Pump\n"
+            "Type: Pump\n"
+            "Design Pressure: 10 bar\n"
+            "Design Flow: 100 m3/h\n"
+        ).encode("utf-8")
+        rev_b = (
+            "EQUIPMENT DATASHEET\n"
+            "Revision: Rev B\n"
+            "Equipment: P-101\n"
+            "Description: Main Feed Pump\n"
+            "Type: Pump\n"
+            "Design Pressure: 12 bar\n"
+            "Seal Plan: API 53A\n"
+        ).encode("utf-8")
+
+        for fname, raw in [("p101_rev_a.txt", rev_a), ("p101_rev_b.txt", rev_b)]:
+            prev = client.post(
+                "/api/ingestion/preview",
+                headers=headers,
+                files={"file": (fname, raw, "text/plain")},
+            ).json()
+            prev["confirmed_document_type"] = "datasheet"
+            for cf in prev.get("conflicts", []):
+                cf["approved"] = True
+            conf = client.post("/api/ingestion/confirm", headers=headers, json=prev)
+            assert conf.status_code == 200
+
+        cmp_res = client.post(
+            "/api/agent/query",
+            headers=headers,
+            json={"question": "Compare the previous datasheet with the latest one for P-101."},
+        )
+        assert cmp_res.status_code == 200
+        cmp_body = cmp_res.json()
+        assert "| Equipment | Parameter | Previous | Latest | Change |" in cmp_body["answer"]
+        assert "10 bar" in cmp_body["answer"] and "12 bar" in cmp_body["answer"]
+        assert len(cmp_body["version_comparison"]) >= 1
+        assert any(c.get("changed") for c in cmp_body["version_comparison"])
+
+        # Same-revision ambiguity: two documents with Rev X on P-202 must warn instead of assuming previous/latest
+        dup_rev_1 = (
+            "EQUIPMENT DATASHEET\nRevision: Rev X\nEquipment: P-202\nType: Pump\nDesign Pressure: 8 bar\n"
+        ).encode("utf-8")
+        dup_rev_2 = (
+            "EQUIPMENT DATASHEET\nRevision: Rev X\nEquipment: P-202\nType: Pump\nDesign Pressure: 9 bar\n"
+        ).encode("utf-8")
+        for fname, raw in [("p202_a.txt", dup_rev_1), ("p202_b.txt", dup_rev_2)]:
+            prev = client.post(
+                "/api/ingestion/preview",
+                headers=headers,
+                files={"file": (fname, raw, "text/plain")},
+            ).json()
+            prev["confirmed_document_type"] = "datasheet"
+            for cf in prev.get("conflicts", []):
+                cf["approved"] = True
+            client.post("/api/ingestion/confirm", headers=headers, json=prev)
+
+        amb = client.post(
+            "/api/agent/query",
+            headers=headers,
+            json={"question": "Compare the previous datasheet with the latest one for P-202."},
+        )
+        assert amb.status_code == 200
+        amb_body = amb.json()
+        assert amb_body["error_category"] in {"incomplete_history", "conflicting_specifications"}
+
+
+def test_edit7_graph_progressive_loading_search_focus_and_workspace_isolation(tmp_path: Path, monkeypatch):
+    from app.agent.checkpointing import _checkpointer_cache
+    from app.database.relate_client import relate_client as singleton_client
+    from app.services.plant_service import seed_demo_for_workspace
+
+    db_path = tmp_path / "e7_plantgraph.rl"
+    cp_path = tmp_path / "e7_checkpoints.db"
+    monkeypatch.setattr(singleton_client, "db_path", db_path)
+    monkeypatch.setattr(settings, "relate_db_path", str(db_path))
+    monkeypatch.setattr(settings, "checkpoint_db_path", str(cp_path))
+    _checkpointer_cache.clear()
+
+    with TestClient(app) as client:
+        alice = client.post(
+            "/api/auth/register",
+            json={"email": "e7_alice@plant.io", "password": "password123", "full_name": "Alice E7"},
+        ).json()
+        bob = client.post(
+            "/api/auth/register",
+            json={"email": "e7_bob@plant.io", "password": "password123", "full_name": "Bob E7"},
+        ).json()
+        h_a = {"Authorization": f"Bearer {alice['access_token']}"}
+        h_b = {"Authorization": f"Bearer {bob['access_token']}"}
+
+        seed_demo_for_workspace(workspace_id=alice["user"]["workspace_id"], client=singleton_client)
+
+        # Full graph vs capped graph (API enforces ge=10 limit)
+        assert client.get("/api/graph?limit=3", headers=h_a).status_code == 422
+        full_g = client.get("/api/graph", headers=h_a).json()
+        assert full_g["metadata"]["node_count"] >= 11
+
+        capped_g = client.get("/api/graph?limit=10", headers=h_a).json()
+        assert len(capped_g["nodes"]) <= 10
+        assert capped_g["metadata"]["truncated"] is True
+
+        # Focus neighborhood around T-101
+        focused_g = client.get("/api/graph?focus_id=T-101&depth=1", headers=h_a).json()
+        focused_ids = {n["id"] for n in focused_g["nodes"]}
+        assert "T-101" in focused_ids and "P-101" in focused_ids
+
+        # Search filtering
+        searched_g = client.get("/api/graph?search=F-101", headers=h_a).json()
+        assert any(n["id"] == "F-101" for n in searched_g["nodes"])
+
+        # Strict workspace isolation
+        bob_g = client.get("/api/graph", headers=h_b).json()
+        assert len(bob_g["nodes"]) == 0
+
+
+def test_gemini_sdk_tool_calling_model_config_provider_switching_and_errors(tmp_path: Path, monkeypatch):
+    from types import SimpleNamespace
+    from google.genai import errors as genai_errors
+
+    from app.agent.checkpointing import _checkpointer_cache
+    from app.agent.llm_provider import classify_provider_exception, get_active_provider, has_llm_configured
+    from app.database.relate_client import relate_client as singleton_client
+    from app.services.plant_service import seed_demo_for_workspace
+
+    db_path = tmp_path / "gem_plantgraph.rl"
+    cp_path = tmp_path / "gem_checkpoints.db"
+    monkeypatch.setattr(singleton_client, "db_path", db_path)
+    monkeypatch.setattr(settings, "relate_db_path", str(db_path))
+    monkeypatch.setattr(settings, "checkpoint_db_path", str(cp_path))
+    _checkpointer_cache.clear()
+
+    # 1. Verify default provider switching
+    monkeypatch.setattr(settings, "llm_provider", "gemini")
+    monkeypatch.setattr(settings, "gemini_api_key", "fake-gemini-key-xyz-999")
+    monkeypatch.setattr(settings, "gemini_model", "gemini-2.5-flash")
+    monkeypatch.setattr(settings, "openai_api_key", "")
+    assert get_active_provider() == "gemini"
+    assert has_llm_configured() is True
+
+    monkeypatch.setattr(settings, "llm_provider", "openai")
+    assert get_active_provider() == "openai"
+    assert has_llm_configured() is False
+    monkeypatch.setattr(settings, "openai_api_key", "fake-openai-key")
+    assert has_llm_configured() is True
+
+    # Switch back to Gemini primary
+    monkeypatch.setattr(settings, "llm_provider", "gemini")
+    monkeypatch.setattr(settings, "openai_api_key", "")
+
+    observed_tool_names = []
+    call_counter = {"n": 0}
+
+    class _FakeModels:
+        def generate_content(self, *, model, contents, config):
+            call_counter["n"] += 1
+            if call_counter["n"] == 1:
+                assert model == "gemini-2.5-flash"
+                decls = config.tools[0].function_declarations
+                observed_tool_names.extend([d.name for d in decls])
+                fc = SimpleNamespace(id="call-1", name="lc_equipment_lookup", args={"query": "P-101"})
+                cand = SimpleNamespace(content=SimpleNamespace(role="model", parts=[]))
+                return SimpleNamespace(candidates=[cand], function_calls=[fc], text="")
+            # Second call receives real Relate tool output
+            last_parts = contents[-1].parts
+            fn_resp = last_parts[0].function_response
+            assert fn_resp.name == "lc_equipment_lookup"
+            assert "Transfer Pump A" in str(fn_resp.response)
+            cand = SimpleNamespace(content=SimpleNamespace(role="model", parts=[]))
+            return SimpleNamespace(
+                candidates=[cand],
+                function_calls=[],
+                text="Verified from Relate: **P-101** is `Transfer Pump A` located in Water Treatment.",
+            )
+
+    class _FakeGenAIClient:
+        def __init__(self, api_key: str, **_kwargs):
+            self.api_key = api_key
+            self.models = _FakeModels()
+
+    monkeypatch.setattr("app.agent.llm_provider.genai.Client", _FakeGenAIClient)
+
+    with TestClient(app) as client:
+        reg = client.post(
+            "/api/auth/register",
+            json={"email": "gem@plant.io", "password": "password123", "full_name": "Gemini Eng"},
+        ).json()
+        headers = {"Authorization": f"Bearer {reg['access_token']}"}
+        ws_id = reg["user"]["workspace_id"]
+        seed_demo_for_workspace(workspace_id=ws_id, client=singleton_client)
+
+        res = client.post(
+            "/api/agent/query",
+            headers=headers,
+            json={"question": "Tell me about Pump P-101."},
+        )
+        assert res.status_code == 200
+        body = res.json()
+        assert body["mode"] == "gemini:gemini-2.5-flash"
+        assert "Transfer Pump A" in body["answer"]
+        assert "P-101" in body["highlighted_node_ids"]
+        for expected_tool in (
+            "lc_equipment_lookup",
+            "lc_relationship_traversal",
+            "lc_maintenance_lookup",
+            "lc_safety_lookup",
+            "lc_document_retrieval",
+            "lc_relate_graph_query",
+        ):
+            assert expected_tool in observed_tool_names
+
+        # 2. Verify error handling (invalid API key, quota, unavailable model, network, malformed) & secret redaction
+        class _InvalidKeyModels:
+            def generate_content(self, **_kwargs):
+                raise genai_errors.APIError(401, {"error": {"message": "API_KEY_INVALID fake-gemini-key-xyz-999"}})
+
+        class _FakeBadClient:
+            def __init__(self, api_key: str, **_kwargs):
+                self.models = _InvalidKeyModels()
+
+        monkeypatch.setattr("app.agent.llm_provider.genai.Client", _FakeBadClient)
+        err_res = client.post(
+            "/api/agent/query",
+            headers=headers,
+            json={"question": "Tell me about Pump P-101."},
+        )
+        assert err_res.status_code == 200
+        err_body = err_res.json()
+        assert err_body["mode"] == "deterministic_fallback"
+        assert err_body["error_category"] == "invalid_api_key"
+        assert "fake-gemini-key-xyz-999" not in err_body["answer"]
+        assert "Transfer Pump A" in err_body["answer"]
+
+        # Quota, unavailable model, network, malformed error classifications
+        q_err = classify_provider_exception(genai_errors.APIError(429, {"error": {"message": "RESOURCE_EXHAUSTED"}}), secret="sec", provider="gemini")
+        assert q_err.category == "quota_exceeded"
+        m_err = classify_provider_exception(genai_errors.APIError(404, {"error": {"message": "model not found"}}), secret="sec", provider="gemini")
+        assert m_err.category == "model_unavailable"
+        n_err = classify_provider_exception(TimeoutError("Request timed out"), secret="sec", provider="gemini")
+        assert n_err.category == "network_error"
+        mal_err = classify_provider_exception(ValueError("No candidates in JSON response"), secret="sec", provider="gemini")
+        assert mal_err.category == "malformed_response"
+
+
+def test_unlimited_scalable_batch_streaming_backpressure_idempotency_and_cleanup(tmp_path: Path, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from app.agent.checkpointing import _checkpointer_cache
+    from app.database.relate_client import relate_client as singleton_client
+    from app.services.batch_service import batch_manager
+
+    db_path = tmp_path / "scale_plantgraph.rl"
+    cp_path = tmp_path / "scale_checkpoints.db"
+    upload_dir = tmp_path / "scale_uploads"
+    monkeypatch.setattr(singleton_client, "db_path", db_path)
+    monkeypatch.setattr(settings, "relate_db_path", str(db_path))
+    monkeypatch.setattr(settings, "checkpoint_db_path", str(cp_path))
+    monkeypatch.setattr(settings, "upload_dir", str(upload_dir))
+    monkeypatch.setattr(settings, "batch_worker_count", 2)
+    monkeypatch.setattr(settings, "batch_max_retries", 2)
+    _checkpointer_cache.clear()
+
+    with TestClient(app) as client:
+        reg = client.post(
+            "/api/auth/register",
+            json={"email": "scale@plant.io", "password": "password123", "full_name": "Scale Eng"},
+        ).json()
+        headers = {"Authorization": f"Bearer {reg['access_token']}"}
+
+        # 1. Dynamic batch config & queue telemetry report unlimited file count
+        cfg = client.get("/api/batches/config", headers=headers).json()
+        assert cfg["unlimited_file_count"] is True
+        assert cfg["worker_count"] == 2
+
+        qstat = client.get("/api/batches/queue/status", headers=headers).json()
+        assert qstat["backpressure_active"] is False
+
+        # 2. Create batch + upload chunk with idempotency keys & replay identical chunk (must not duplicate!)
+        batch_id = client.post("/api/batches/create", headers=headers).json()["batch_id"]
+        doc_bytes = (
+            "EQUIPMENT DATASHEET\nEquipment: P-901\nDescription: High Head Pump\nType: Pump\nDesign Pressure: 18 bar\n"
+        ).encode("utf-8")
+        res1 = client.post(
+            f"/api/batches/{batch_id}/files?idempotency_keys=k-chunk0-0",
+            headers=headers,
+            files=[("files", ("p901.txt", doc_bytes, "text/plain"))],
+        )
+        assert res1.status_code == 200
+        # Simulated interrupted chunk retry with identical idempotency key
+        res_retry = client.post(
+            f"/api/batches/{batch_id}/files?idempotency_keys=k-chunk0-0",
+            headers=headers,
+            files=[("files", ("p901.txt", doc_bytes, "text/plain"))],
+        )
+        assert res_retry.status_code == 200
+        batch_manager.wait_for_batch(batch_id, timeout=15.0)
+        detail = client.get(f"/api/batches/{batch_id}", headers=headers).json()
+        assert detail["batch"]["counts"]["total_uploaded"] == 1
+        assert detail["batch"]["counts"]["ready_for_approval"] == 1
+
+        # 3. Queue backpressure returns HTTP 429 + Retry-After when pending jobs reach ceiling
+        monkeypatch.setattr(settings, "batch_max_inflight_queue", 10)
+        conn = batch_manager._connect()
+        try:
+            now = datetime.now(timezone.utc).isoformat()
+            for i in range(10):
+                conn.execute(
+                    """
+                    INSERT INTO batch_documents (
+                        doc_record_id, batch_id, workspace_id, user_id, filename, file_hash,
+                        file_path, file_size_bytes, status, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 10, 'Queued', ?, ?)
+                    """,
+                    (f"BP-{i}", "BP-BATCH", reg["user"]["workspace_id"], reg["user"]["id"], f"bp_{i}.txt", f"h{i}", "/tmp/none", now, now),
+                )
+            conn.commit()
+        finally:
+            conn.close()
+
+        bp_res = client.post(
+            f"/api/batches/{batch_id}/files",
+            headers=headers,
+            files=[("files", ("overflow.txt", b"EQUIPMENT DATASHEET\nEquipment: P-902\nType: Pump\n", "text/plain"))],
+        )
+        assert bp_res.status_code == 429
+        assert bp_res.headers.get("retry-after") == "5"
+
+        # Clean up synthetic backpressure rows
+        conn = batch_manager._connect()
+        try:
+            conn.execute("DELETE FROM batch_documents WHERE batch_id = 'BP-BATCH'")
+            conn.commit()
+        finally:
+            conn.close()
+
+        # 4. Stale abandoned temporary batch upload cleanup
+        empty_batch = client.post("/api/batches/create", headers=headers).json()["batch_id"]
+        stale_dir = (upload_dir / reg["user"]["workspace_id"] / "batches" / empty_batch).resolve()
+        stale_dir.mkdir(parents=True, exist_ok=True)
+        (stale_dir / "partial.tmp").write_bytes(b"half")
+        old_ts = (datetime.now(timezone.utc) - timedelta(hours=30)).isoformat()
+        conn = batch_manager._connect()
+        try:
+            conn.execute("UPDATE batch_jobs SET updated_at = ? WHERE batch_id = ?", (old_ts, empty_batch))
+            conn.commit()
+        finally:
+            conn.close()
+        cleaned = batch_manager.cleanup_abandoned_uploads(max_age_hours=24)
+        assert cleaned >= 1
+        assert not stale_dir.exists()
+
+
+def test_chat_conversation_routing_thread_persistence_and_error_resilience(tmp_path: Path, monkeypatch):
+    from types import SimpleNamespace
+    from app.agent.checkpointing import _checkpointer_cache
+    from app.database.relate_client import RelateDatabaseError, relate_client as singleton_client
+    from app.services.plant_service import seed_demo_for_workspace
+
+    db_path = tmp_path / "conv_plantgraph.rl"
+    cp_path = tmp_path / "conv_checkpoints.db"
+    monkeypatch.setattr(singleton_client, "db_path", db_path)
+    monkeypatch.setattr(settings, "relate_db_path", str(db_path))
+    monkeypatch.setattr(settings, "checkpoint_db_path", str(cp_path))
+    monkeypatch.setattr(settings, "gemini_api_key", "")
+    monkeypatch.setattr(settings, "openai_api_key", "")
+    _checkpointer_cache.clear()
+
+    with TestClient(app) as client:
+        reg = client.post(
+            "/api/auth/register",
+            json={"email": "conv@plant.io", "password": "password123", "full_name": "Conv User"},
+        ).json()
+        headers = {"Authorization": f"Bearer {reg['access_token']}"}
+        ws_id = reg["user"]["workspace_id"]
+
+        # 0. Status endpoint exposes config without leaking secrets
+        st = client.get("/api/agent/status", headers=headers)
+        assert st.status_code == 200 and st.json()["provider"] == "gemini"
+        assert "api_key" not in st.text
+
+        # 1. Conversational messages work even on unseeded workspace without Relate queries
+        r_hey = client.post("/api/agent/query", headers=headers, json={"question": "Hey"})
+        assert r_hey.status_code == 200
+        hey_body = r_hey.json()
+        assert "Welcome to **PlantGraph AI**" in hey_body["answer"]
+        assert hey_body["cypher_queries"] == []
+        tid = hey_body["thread_id"]
+
+        for msg, expected_substr in [
+            ("Hello", "Hello!"),
+            ("How are you?", "ready to assist"),
+            ("What can you do?", "What PlantGraph AI Can Do"),
+            ("Help me", "How to Use PlantGraph AI"),
+        ]:
+            res = client.post(
+                "/api/agent/query",
+                headers=headers,
+                json={"question": msg, "thread_id": tid},
+            )
+            assert res.status_code == 200
+            body = res.json()
+            assert body["thread_id"] == tid
+            assert body["cypher_queries"] == []
+            assert expected_substr in body["answer"]
+
+        # Casual conversation does not pollute AgentMemory
+        mems = client.get("/api/memory", headers=headers).json()
+        assert len(mems) == 0
+
+        # 2. Seed industrial data & ask follow-up industrial questions on same thread
+        seed_demo_for_workspace(workspace_id=ws_id, client=singleton_client)
+        r_pumps = client.post(
+            "/api/agent/query",
+            headers=headers,
+            json={"question": "Show me all pumps.", "thread_id": tid},
+        )
+        assert r_pumps.status_code == 200
+        assert "P-101" in r_pumps.json()["answer"]
+
+        r_conn = client.post(
+            "/api/agent/query",
+            headers=headers,
+            json={"question": "What is connected to P-101?", "thread_id": tid},
+        )
+        assert r_conn.status_code == 200
+        assert len(r_conn.json()["cypher_queries"]) >= 1
+
+        # 3. Malformed / empty Gemini response never yields an empty answer to user
+        monkeypatch.setattr(settings, "gemini_api_key", "fake-key-for-empty-test")
+
+        class _EmptyModels:
+            def generate_content(self, **_kwargs):
+                return SimpleNamespace(candidates=[], function_calls=[], text="")
+
+        class _FakeEmptyClient:
+            def __init__(self, **_kwargs):
+                self.models = _EmptyModels()
+
+        monkeypatch.setattr("app.agent.llm_provider.genai.Client", _FakeEmptyClient)
+        r_empty_llm = client.post(
+            "/api/agent/query",
+            headers=headers,
+            json={"question": "Hey", "thread_id": tid},
+        )
+        assert r_empty_llm.status_code == 200
+        assert r_empty_llm.json()["answer"].strip() != ""
+        assert r_empty_llm.json()["error_category"] == "malformed_response"
+
+        # 4. Relate DB failure on industrial query returns clean 503 without stack trace
+        monkeypatch.setattr(settings, "gemini_api_key", "")
+        monkeypatch.setattr(
+            "app.api.routes.run_agent_query",
+            lambda *a, **kw: (_ for _ in ()).throw(RelateDatabaseError("store locked")),
+        )
+        r_db_down = client.post(
+            "/api/agent/query",
+            headers=headers,
+            json={"question": "What is connected to P-101?"},
+        )
+        assert r_db_down.status_code == 503
+        assert "temporarily unavailable" in r_db_down.json()["detail"]

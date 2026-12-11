@@ -10,6 +10,7 @@ from app.api.auth_routes import auth_router
 from app.api.routes import router as api_router
 from app.config import settings
 from app.database.relate_client import RelateDatabaseError, relate_client
+from app.services.batch_service import batch_manager
 
 logging.basicConfig(
     level=logging.INFO,
@@ -36,7 +37,18 @@ async def lifespan(_app: FastAPI):
         )
     except RelateDatabaseError as exc:
         logger.warning("Relate database check on startup: %s", exc)
+    try:
+        batch_manager.start()
+        cleaned = batch_manager.cleanup_abandoned_uploads()
+        if cleaned:
+            logger.info("Cleaned up %s abandoned temporary batch directory/directories.", cleaned)
+        resumed = batch_manager.recover_interrupted_batches()
+        if resumed:
+            logger.info("Resumed %s interrupted batch document job(s) after startup.", resumed)
+    except Exception as exc:
+        logger.warning("Batch recovery skipped on startup: %s", exc)
     yield
+    batch_manager.shutdown(wait=False)
 
 
 app = FastAPI(

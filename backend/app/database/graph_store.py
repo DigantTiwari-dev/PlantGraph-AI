@@ -693,6 +693,7 @@ def upsert_document_statements(
     extraction_method: str = "",
     warnings: Optional[List[str]] = None,
     draft_json: Optional[str] = None,
+    document_version: int = 1,
 ) -> List[Tuple[str, Dict[str, Any]]]:
     timestamp = ingested_at or datetime.now(timezone.utc).isoformat()
     ws_key = make_ws_key(workspace_id, doc_id)
@@ -710,6 +711,7 @@ def upsert_document_statements(
                 d.processing_status = $processing_status,
                 d.file_size_bytes = $file_size_bytes,
                 d.extraction_method = $extraction_method,
+                d.document_version = $document_version,
                 d.warnings_json = $warnings_json,
                 d.draft_json = CASE WHEN $draft_json <> '' THEN $draft_json ELSE coalesce(d.draft_json, '') END
             WITH d
@@ -730,6 +732,7 @@ def upsert_document_statements(
                 "processing_status": processing_status,
                 "file_size_bytes": int(file_size_bytes),
                 "extraction_method": extraction_method,
+                "document_version": int(document_version),
                 "warnings_json": json.dumps(warnings or [], ensure_ascii=False),
                 "draft_json": draft_json or "",
             },
@@ -1428,6 +1431,10 @@ def get_full_graph(
     include_pipelines: bool = False,
     include_safety: bool = True,
     workspace_id: Optional[str] = None,
+    limit: Optional[int] = None,
+    search: Optional[str] = None,
+    focus_id: Optional[str] = None,
+    depth: int = 2,
 ) -> GraphPayload:
     """Retrieve the live knowledge graph from Relate for visualization (scoped by workspace_id)."""
     if not client.store_exists():
@@ -1739,12 +1746,70 @@ def get_full_graph(
                 properties=pprops,
             )
 
+    total_nodes = len(nodes)
+    total_edges = len(edges)
+    filtered_nodes = list(nodes.values())
+    filtered_edges = list(edges.values())
+
+    # Optional server-side focus / search neighborhood filtering for large graphs
+    if focus_id and focus_id in nodes:
+        keep_ids: Set[str] = {focus_id}
+        frontier: Set[str] = {focus_id}
+        for _ in range(max(1, min(int(depth), 4))):
+            next_frontier: Set[str] = set()
+            for e in filtered_edges:
+                if e.source in frontier and e.target not in keep_ids:
+                    next_frontier.add(e.target)
+                if e.target in frontier and e.source not in keep_ids:
+                    next_frontier.add(e.source)
+            keep_ids.update(next_frontier)
+            frontier = next_frontier
+            if not frontier:
+                break
+        filtered_nodes = [n for n in filtered_nodes if n.id in keep_ids]
+        filtered_edges = [e for e in filtered_edges if e.source in keep_ids and e.target in keep_ids]
+    elif search and search.strip():
+        q = search.strip().lower()
+        seed_ids = {
+            n.id
+            for n in filtered_nodes
+            if q in n.id.lower() or q in n.label.lower() or q in n.equipment_type.lower()
+        }
+        keep_ids = set(seed_ids)
+        for e in filtered_edges:
+            if e.source in seed_ids:
+                keep_ids.add(e.target)
+            if e.target in seed_ids:
+                keep_ids.add(e.source)
+        filtered_nodes = [n for n in filtered_nodes if n.id in keep_ids]
+        filtered_edges = [e for e in filtered_edges if e.source in keep_ids and e.target in keep_ids]
+
+    truncated = False
+    if limit is not None and len(filtered_nodes) > limit:
+        truncated = True
+        filtered_nodes.sort(
+            key=lambda n: (
+                0 if n.node_category == "Equipment" else 1,
+                0 if n.has_active_issue else 1,
+                n.id,
+            )
+        )
+        filtered_nodes = filtered_nodes[:limit]
+        keep_set = {n.id for n in filtered_nodes}
+        filtered_edges = [e for e in filtered_edges if e.source in keep_set and e.target in keep_set]
+
     return GraphPayload(
-        nodes=list(nodes.values()),
-        edges=list(edges.values()),
+        nodes=filtered_nodes,
+        edges=filtered_edges,
         metadata={
-            "node_count": len(nodes),
-            "edge_count": len(edges),
+            "node_count": len(filtered_nodes),
+            "edge_count": len(filtered_edges),
+            "total_nodes": total_nodes,
+            "total_edges": total_edges,
+            "truncated": truncated,
+            "applied_limit": limit,
+            "focus_id": focus_id,
+            "search": search,
             "workspace_id": workspace_id or "all",
             "database": str(client.db_path),
         },

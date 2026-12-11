@@ -1,27 +1,35 @@
 import React, { useEffect, useState } from 'react'
 import {
+  AlertTriangle,
   Archive,
+  ArrowRight,
   Bot,
   Brain,
+  CheckCircle2,
   ChevronDown,
   ChevronRight,
+  Clock,
   Code2,
   FileText,
   GitBranch,
   History,
+  Loader2,
   MessageSquarePlus,
   Network,
+  RotateCcw,
   Send,
   ShieldAlert,
   Sparkles,
   Trash2,
   Wrench,
   X,
+  XCircle,
 } from 'lucide-react'
 import {
   confirmAgentAction,
   deleteAgentThread,
   deleteMemory,
+  fetchAgentStatus,
   fetchAgentThreads,
   fetchMemories,
   fetchThreadHistory,
@@ -29,6 +37,55 @@ import {
   updateMemory,
 } from '../services/api'
 import GraphCanvas from '../components/GraphCanvas'
+import MarkdownRenderer from '../components/MarkdownRenderer'
+
+const ERROR_CATEGORY_LABELS = {
+  no_records_found: { label: 'No Records Found', cls: 'bg-slate-800 border-slate-700 text-slate-300' },
+  insufficient_evidence: { label: 'Insufficient Evidence', cls: 'bg-amber-500/15 border-amber-500/40 text-amber-300' },
+  conflicting_specifications: { label: 'Conflicting Specs', cls: 'bg-rose-500/15 border-rose-500/40 text-rose-300' },
+  incomplete_history: { label: 'Incomplete Revision History', cls: 'bg-amber-500/15 border-amber-500/40 text-amber-300' },
+  tool_failure: { label: 'Tool Execution Failure', cls: 'bg-rose-500/20 border-rose-500/50 text-rose-300' },
+  authorization_failure: { label: 'Authorization Failure', cls: 'bg-rose-500/20 border-rose-500/50 text-rose-300' },
+  ambiguous_query: { label: 'Ambiguous Query', cls: 'bg-amber-500/15 border-amber-500/40 text-amber-300' },
+  invalid_api_key: { label: 'LLM Auth Error (Fallback Active)', cls: 'bg-amber-500/15 border-amber-500/40 text-amber-300' },
+  quota_exceeded: { label: 'LLM Quota Exceeded (Fallback Active)', cls: 'bg-amber-500/15 border-amber-500/40 text-amber-300' },
+  model_unavailable: { label: 'LLM Model Unavailable', cls: 'bg-amber-500/15 border-amber-500/40 text-amber-300' },
+  network_error: { label: 'LLM Network Error (Fallback Active)', cls: 'bg-amber-500/15 border-amber-500/40 text-amber-300' },
+  malformed_response: { label: 'LLM Response Error', cls: 'bg-amber-500/15 border-amber-500/40 text-amber-300' },
+  provider_error: { label: 'LLM Provider Error', cls: 'bg-amber-500/15 border-amber-500/40 text-amber-300' },
+}
+
+const TIER_STYLES = {
+  verified_graph: { label: 'Verified Graph', cls: 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300' },
+  extracted_document: { label: 'Extracted Doc', cls: 'bg-cyan-500/15 border-cyan-500/40 text-cyan-300' },
+  agent_memory: { label: 'Agent Memory', cls: 'bg-violet-500/15 border-violet-500/40 text-violet-300' },
+  unverified: { label: 'Unverified', cls: 'bg-amber-500/15 border-amber-500/40 text-amber-300' },
+}
+
+function StepStatusBadge({ status }) {
+  if (status === 'failed') {
+    return (
+      <span className="inline-flex items-center gap-1 text-[10px] font-mono px-1.5 py-0.5 rounded bg-rose-500/15 border border-rose-500/40 text-rose-300">
+        <XCircle className="w-3 h-3" />
+        failed
+      </span>
+    )
+  }
+  if (status === 'planned') {
+    return (
+      <span className="inline-flex items-center gap-1 text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-800 border border-slate-700 text-slate-300">
+        <Clock className="w-3 h-3" />
+        planned
+      </span>
+    )
+  }
+  return (
+    <span className="inline-flex items-center gap-1 text-[10px] font-mono px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/35 text-emerald-300">
+      <CheckCircle2 className="w-3 h-3" />
+      {status || 'succeeded'}
+    </span>
+  )
+}
 
 const EXAMPLE_QUESTIONS = [
   'Find all pumps connected to Tank T-101 and identify which pumps have maintenance issues.',
@@ -49,9 +106,13 @@ function EvidenceIcon({ type }) {
 export default function AssistantPage({ initialQuestion, onClearInitialQuestion, onInspectInGraph }) {
   const [question, setQuestion] = useState('')
   const [loading, setLoading] = useState(false)
+  const [pendingUserMsg, setPendingUserMsg] = useState(null)
+  const [lastFailedQuestion, setLastFailedQuestion] = useState(null)
+  const [agentStatus, setAgentStatus] = useState(null)
   const [error, setError] = useState(null)
   const [history, setHistory] = useState([])
   const [expandedSteps, setExpandedSteps] = useState({})
+  const [expandedTechCypher, setExpandedTechCypher] = useState({})
   const [threads, setThreads] = useState([])
   const [activeThreadId, setActiveThreadId] = useState(null)
   const [showMemories, setShowMemories] = useState(false)
@@ -60,9 +121,14 @@ export default function AssistantPage({ initialQuestion, onClearInitialQuestion,
 
   const refreshThreadsAndMemories = async () => {
     try {
-      const [thrList, memList] = await Promise.all([fetchAgentThreads(), fetchMemories()])
+      const [thrList, memList, statusRes] = await Promise.all([
+        fetchAgentThreads(),
+        fetchMemories(),
+        fetchAgentStatus().catch(() => null),
+      ])
       setThreads(Array.isArray(thrList) ? thrList : [])
       setMemories(Array.isArray(memList) ? memList : [])
+      if (statusRes) setAgentStatus(statusRes)
     } catch {
       // Optional UI sidebar panels fail softly
     }
@@ -77,17 +143,24 @@ export default function AssistantPage({ initialQuestion, onClearInitialQuestion,
     if (!trimmed || loading) return
     setLoading(true)
     setError(null)
-    setQuestion('')
+    setLastFailedQuestion(null)
+    setPendingUserMsg(trimmed)
     try {
       const result = await queryAgent(trimmed, activeThreadId)
+      if (!result?.answer || !String(result.answer).trim()) {
+        throw new Error('The AI Assistant returned an empty response. Please retry.')
+      }
       if (result.thread_id) {
         setActiveThreadId(result.thread_id)
       }
+      setQuestion('')
       setHistory((prev) => [result, ...prev])
       await refreshThreadsAndMemories()
     } catch (err) {
-      setError(err.response?.data?.detail || err.message || 'Agent query failed')
+      setLastFailedQuestion(trimmed)
+      setError(err.response?.data?.detail || err.message || 'Agent query failed. Please retry.')
     } finally {
+      setPendingUserMsg(null)
       setLoading(false)
     }
   }
@@ -208,7 +281,20 @@ export default function AssistantPage({ initialQuestion, onClearInitialQuestion,
             LangGraph orchestrates read-only Cypher queries, impact traversals, and long-term engineering memory against Relate.
           </p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          {agentStatus && (
+            <span
+              className={`text-[11px] font-mono px-2.5 py-1 rounded border ${
+                agentStatus.llm_configured
+                  ? 'bg-emerald-500/10 border-emerald-500/40 text-emerald-300'
+                  : 'bg-slate-800 border-slate-700 text-slate-300'
+              }`}
+            >
+              {agentStatus.llm_configured
+                ? `${agentStatus.provider}: ${agentStatus.model}`
+                : 'Mode: Offline Relate + Router'}
+            </span>
+          )}
           {activeThreadId && (
             <span className="text-[11px] font-mono px-2.5 py-1 rounded bg-slate-800 border border-slate-700 text-cyan-300">
               Thread: {activeThreadId}
@@ -387,8 +473,37 @@ export default function AssistantPage({ initialQuestion, onClearInitialQuestion,
       </form>
 
       {error && (
-        <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 p-4 text-sm text-rose-200">
-          {error}
+        <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 p-4 text-sm text-rose-200 flex flex-wrap items-center justify-between gap-3">
+          <div className="space-y-1">
+            <div className="font-semibold text-rose-100">Unable to complete AI Assistant request</div>
+            <div className="text-xs text-rose-200/90">{error}</div>
+          </div>
+          {lastFailedQuestion && (
+            <button
+              type="button"
+              disabled={loading}
+              onClick={() => submitQuestion(lastFailedQuestion)}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-xs font-semibold text-white cursor-pointer"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              <span>Retry</span>
+            </button>
+          )}
+        </div>
+      )}
+
+      {loading && pendingUserMsg && (
+        <div className="rounded-xl bg-[#111827] border border-cyan-500/40 p-5 space-y-3">
+          <div>
+            <span className="text-[10px] uppercase tracking-wider text-cyan-400 font-semibold">
+              You
+            </span>
+            <h3 className="text-sm font-semibold text-slate-100 mt-0.5">{pendingUserMsg}</h3>
+          </div>
+          <div className="flex items-center gap-2.5 text-xs text-cyan-300 font-mono">
+            <Loader2 className="w-4 h-4 animate-spin" />
+            <span>PlantGraph AI is thinking and verifying Relate evidence...</span>
+          </div>
         </div>
       )}
 
@@ -419,26 +534,38 @@ export default function AssistantPage({ initialQuestion, onClearInitialQuestion,
                       </span>
                       <h3 className="text-sm font-semibold text-slate-100 mt-0.5">{item.question}</h3>
                     </div>
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      {item.error_category && ERROR_CATEGORY_LABELS[item.error_category] && (
+                        <span
+                          className={`shrink-0 inline-flex items-center gap-1 text-[10px] font-mono px-2 py-0.5 rounded border ${ERROR_CATEGORY_LABELS[item.error_category].cls}`}
+                        >
+                          <AlertTriangle className="w-3 h-3" />
+                          {ERROR_CATEGORY_LABELS[item.error_category].label}
+                        </span>
+                      )}
                       {item.needs_clarification && (
                         <span className="shrink-0 text-[10px] font-mono px-2 py-0.5 rounded bg-amber-500/20 border border-amber-500/40 text-amber-300">
                           Clarification Needed
                         </span>
                       )}
                       <span className="shrink-0 text-[10px] font-mono px-2 py-0.5 rounded bg-slate-800 border border-slate-700 text-slate-300">
-                        {item.mode === 'llm' ? 'LangGraph + LLM' : 'LangGraph + Relate'}
+                        {item.mode?.startsWith('gemini:')
+                          ? `Gemini (${item.mode.slice(7)})`
+                          : item.mode === 'llm'
+                            ? 'LangGraph + LLM'
+                            : 'LangGraph + Relate'}
                       </span>
                     </div>
                   </div>
 
                   {item.plan?.length > 0 && (
                     <div className="text-[11px] font-mono text-slate-400">
-                      Plan: {item.plan.join(' → ')}
+                      Planned Stages: {item.plan.join(' → ')}
                     </div>
                   )}
 
-                  <div className="rounded-lg bg-[#090e1a] border border-slate-800 p-4 text-sm text-slate-200 whitespace-pre-line leading-relaxed">
-                    {item.answer}
+                  <div className="rounded-lg bg-[#090e1a] border border-slate-800 p-4">
+                    <MarkdownRenderer content={item.answer || 'No response received.'} />
                   </div>
 
                   {item.pending_action && (
@@ -518,6 +645,41 @@ export default function AssistantPage({ initialQuestion, onClearInitialQuestion,
                     </div>
                   )}
 
+                  {item.graph_paths?.length > 0 && (
+                    <div className="rounded-lg bg-[#0d1424] border border-cyan-500/30 p-3 space-y-2">
+                      <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-cyan-300">
+                        <GitBranch className="w-3.5 h-3.5" />
+                        <span>Verified Relate Graph Paths ({item.graph_paths.length})</span>
+                      </div>
+                      <div className="space-y-1.5">
+                        {item.graph_paths.map((gp, pIdx) => (
+                          <div
+                            key={pIdx}
+                            className="flex flex-wrap items-center gap-1.5 text-xs font-mono text-slate-200 bg-[#090e1a] border border-slate-800 rounded px-2.5 py-1.5"
+                          >
+                            {gp.nodes ? (
+                              gp.nodes.map((nodeLabel, nIdx) => (
+                                <React.Fragment key={`${nodeLabel}-${nIdx}`}>
+                                  <span className="px-1.5 py-0.5 rounded bg-cyan-500/10 border border-cyan-500/30 text-cyan-200">
+                                    {nodeLabel}
+                                  </span>
+                                  {nIdx < gp.nodes.length - 1 && (
+                                    <span className="inline-flex items-center gap-1 text-[10px] text-slate-400">
+                                      <span>─[{gp.relations?.[nIdx] || 'CONNECTED'}]</span>
+                                      <ArrowRight className="w-3 h-3 text-cyan-400" />
+                                    </span>
+                                  )}
+                                </React.Fragment>
+                              ))
+                            ) : (
+                              <span>{gp.summary || JSON.stringify(gp)}</span>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
                   <div>
                     <button
                       type="button"
@@ -531,7 +693,7 @@ export default function AssistantPage({ initialQuestion, onClearInitialQuestion,
                       ) : (
                         <ChevronRight className="w-3.5 h-3.5" />
                       )}
-                      <span>Agent Investigation Steps ({item.steps.length})</span>
+                      <span>Investigation Timeline ({item.steps.length})</span>
                     </button>
 
                     {stepsOpen && (
@@ -541,17 +703,25 @@ export default function AssistantPage({ initialQuestion, onClearInitialQuestion,
                             key={sIdx}
                             className="rounded-lg bg-[#0d1424] border border-slate-800/80 p-3 space-y-1.5"
                           >
-                            <div className="flex items-center justify-between gap-2">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
                               <span className="text-xs font-semibold text-slate-200">{s.step}</span>
-                              <span className="text-[10px] font-mono text-cyan-400 bg-cyan-500/10 px-1.5 py-0.5 rounded">
-                                {s.tool}
-                              </span>
+                              <div className="flex items-center gap-1.5">
+                                <StepStatusBadge status={s.status} />
+                                {typeof s.duration_ms === 'number' && s.duration_ms > 0 && (
+                                  <span className="text-[10px] font-mono text-slate-500">
+                                    {s.duration_ms}ms
+                                  </span>
+                                )}
+                                <span className="text-[10px] font-mono text-cyan-400 bg-cyan-500/10 px-1.5 py-0.5 rounded">
+                                  {s.tool}
+                                </span>
+                              </div>
                             </div>
                             <p className="text-xs text-slate-400">{s.summary}</p>
-                            {s.cypher && (
-                              <pre className="mt-1.5 rounded bg-[#070b14] border border-slate-800 p-2 text-[11px] font-mono text-sky-300 overflow-x-auto">
-                                {s.cypher}
-                              </pre>
+                            {s.error && (
+                              <p className="text-[11px] font-mono text-rose-300 bg-rose-500/10 border border-rose-500/30 rounded px-2 py-1">
+                                Error: {s.error}
+                              </p>
                             )}
                           </div>
                         ))}
@@ -562,44 +732,95 @@ export default function AssistantPage({ initialQuestion, onClearInitialQuestion,
                   {item.evidence.length > 0 && (
                     <div className="space-y-2">
                       <h4 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
-                        Verified Relate Evidence ({item.evidence.length})
+                        Supporting Evidence & Verification ({item.evidence.length})
                       </h4>
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                        {item.evidence.map((ev, eIdx) => (
-                          <button
-                            type="button"
-                            key={`${ev.id}-${eIdx}`}
-                            onClick={() => setSelectedEvidence(ev)}
-                            className="text-left rounded-lg bg-[#0d1424] hover:border-cyan-500/50 border border-slate-800 p-3 space-y-1 cursor-pointer transition-colors"
-                          >
-                            <div className="flex items-center gap-2 text-xs font-semibold text-slate-200">
-                              <EvidenceIcon type={ev.type} />
-                              <span className="truncate">{ev.title}</span>
-                            </div>
-                            <p className="text-xs text-slate-400 line-clamp-2">{ev.detail}</p>
-                            {ev.source_document && (
-                              <p className="text-[11px] font-mono text-slate-500">
-                                Source: {ev.source_document}
-                                {ev.page ? ` (p.${ev.page})` : ''}
-                              </p>
-                            )}
-                          </button>
-                        ))}
+                        {item.evidence.map((ev, eIdx) => {
+                          const tier = TIER_STYLES[ev.confidence_tier] || TIER_STYLES.verified_graph
+                          return (
+                            <button
+                              type="button"
+                              key={`${ev.id}-${eIdx}`}
+                              onClick={() => setSelectedEvidence(ev)}
+                              className="text-left rounded-lg bg-[#0d1424] hover:border-cyan-500/50 border border-slate-800 p-3 space-y-1.5 cursor-pointer transition-colors"
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <div className="flex items-center gap-2 text-xs font-semibold text-slate-200 min-w-0">
+                                  <EvidenceIcon type={ev.type} />
+                                  <span className="truncate">{ev.title}</span>
+                                </div>
+                                <span
+                                  className={`shrink-0 text-[9px] font-mono px-1.5 py-0.5 rounded border ${tier.cls}`}
+                                >
+                                  {tier.label}
+                                </span>
+                              </div>
+                              {(ev.equipment_tag || ev.property_name) && (
+                                <div className="text-[11px] font-mono text-cyan-300 truncate">
+                                  {ev.equipment_tag ? `[${ev.equipment_tag}] ` : ''}
+                                  {ev.property_name ? `${ev.property_name}: ${ev.value ?? ''}` : ''}
+                                </div>
+                              )}
+                              <p className="text-xs text-slate-400 line-clamp-2">{ev.detail}</p>
+                              {(ev.source_document || ev.revision) && (
+                                <p className="text-[11px] font-mono text-slate-500 truncate">
+                                  Source: {ev.source_document || 'Graph Record'}
+                                  {ev.page ? ` (p.${ev.page})` : ''}
+                                  {ev.revision ? ` · ${ev.revision}` : ''}
+                                </p>
+                              )}
+                            </button>
+                          )
+                        })}
                       </div>
                     </div>
                   )}
 
                   {item.recalled_memories?.length > 0 && (
-                    <div className="rounded-lg bg-violet-500/5 border border-violet-500/25 p-3 space-y-1">
-                      <div className="text-[11px] font-semibold text-violet-300 uppercase tracking-wider flex items-center gap-1.5">
-                        <Brain className="w-3.5 h-3.5" />
-                        Recalled Workspace Memories ({item.recalled_memories.length})
+                    <div className="rounded-lg bg-violet-500/5 border border-violet-500/25 p-3 space-y-1.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="text-[11px] font-semibold text-violet-300 uppercase tracking-wider flex items-center gap-1.5">
+                          <Brain className="w-3.5 h-3.5" />
+                          Recalled Conversational Memory ({item.recalled_memories.length})
+                        </div>
+                        <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-violet-500/15 border border-violet-500/30 text-violet-300">
+                          Conversational Context · Not Verified Engineering Truth
+                        </span>
                       </div>
                       {item.recalled_memories.map((rm) => (
                         <div key={rm.id} className="text-xs text-slate-300">
                           <span className="font-mono text-violet-300">[{rm.category}]</span> {rm.summary}
                         </div>
                       ))}
+                    </div>
+                  )}
+
+                  {(item.cypher_queries?.length > 0 || item.steps.some((s) => s.cypher)) && (
+                    <div>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setExpandedTechCypher((prev) => ({ ...prev, [idx]: !prev[idx] }))
+                        }
+                        className="inline-flex items-center gap-1.5 text-[11px] font-mono text-slate-500 hover:text-slate-300 cursor-pointer"
+                      >
+                        <Code2 className="w-3 h-3" />
+                        <span>
+                          {expandedTechCypher[idx] ? 'Hide' : 'Show'} Technical Query Details (Dev)
+                        </span>
+                      </button>
+                      {expandedTechCypher[idx] && (
+                        <div className="mt-2 space-y-1.5 max-h-40 overflow-y-auto">
+                          {item.cypher_queries.map((q, qIdx) => (
+                            <pre
+                              key={qIdx}
+                              className="rounded bg-[#070b14] border border-slate-800 p-2 text-[10px] font-mono text-sky-300 overflow-x-auto"
+                            >
+                              {q}
+                            </pre>
+                          ))}
+                        </div>
+                      )}
                     </div>
                   )}
                 </div>
@@ -637,24 +858,6 @@ export default function AssistantPage({ initialQuestion, onClearInitialQuestion,
                   heightClass="h-[430px]"
                 />
               )}
-              {latest.cypher_queries?.length > 0 && (
-                <div className="space-y-1.5 pt-1">
-                  <div className="flex items-center gap-1.5 text-xs font-medium text-slate-400">
-                    <Code2 className="w-3.5 h-3.5 text-cyan-400" />
-                    <span>Executed Read-Only Cypher ({latest.cypher_queries.length})</span>
-                  </div>
-                  <div className="max-h-36 overflow-y-auto space-y-1.5">
-                    {latest.cypher_queries.map((q, i) => (
-                      <pre
-                        key={i}
-                        className="rounded bg-[#070b14] border border-slate-800 p-2 text-[10px] font-mono text-cyan-300 overflow-x-auto"
-                      >
-                        {q}
-                      </pre>
-                    ))}
-                  </div>
-                </div>
-              )}
             </div>
           </div>
         </div>
@@ -685,10 +888,25 @@ export default function AssistantPage({ initialQuestion, onClearInitialQuestion,
             </div>
             <div className="text-xs font-mono text-slate-400 space-y-1">
               <div>Evidence ID: {selectedEvidence.id}</div>
+              {selectedEvidence.confidence_tier && (
+                <div>Tier: {TIER_STYLES[selectedEvidence.confidence_tier]?.label || selectedEvidence.confidence_tier}</div>
+              )}
+              {selectedEvidence.verification_status && (
+                <div>Verification Status: {selectedEvidence.verification_status}</div>
+              )}
+              {selectedEvidence.equipment_tag && (
+                <div>Equipment Tag: {selectedEvidence.equipment_tag}</div>
+              )}
+              {selectedEvidence.property_name && (
+                <div>
+                  Property: {selectedEvidence.property_name} = {selectedEvidence.value ?? 'N/A'}
+                </div>
+              )}
               {selectedEvidence.source_document && (
                 <div>
                   Source Document: {selectedEvidence.source_document}
                   {selectedEvidence.page ? ` · Page ${selectedEvidence.page}` : ''}
+                  {selectedEvidence.revision ? ` · ${selectedEvidence.revision}` : ''}
                 </div>
               )}
             </div>

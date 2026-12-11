@@ -501,7 +501,7 @@ def compare_document_versions(
     if not client.store_exists():
         return {"tool": "compare_document_versions", "cypher": "", "comparisons": [], "documents": []}
 
-    clauses: List[str] = []
+    clauses: List[str] = ["coalesce(sp.archived, false) = false"]
     params: Dict[str, Any] = {}
     if workspace_id:
         clauses.append("sp.workspace_id = $workspace_id")
@@ -513,7 +513,7 @@ def compare_document_versions(
         clauses.append("toLower(sp.source_document) CONTAINS toLower($filename)")
         params["filename"] = filename
 
-    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    where_sql = f"WHERE {' AND '.join(clauses)}"
     cypher = f"""
     MATCH (sp:EngineeringSpecification)
     {where_sql}
@@ -521,73 +521,160 @@ def compare_document_versions(
            sp.value AS value, sp.source_document AS source_document,
            sp.version AS version, sp.page AS page, sp.evidence AS evidence,
            sp.status AS status
-    ORDER BY sp.equipment_id ASC, sp.spec_key ASC, sp.version ASC
+    ORDER BY sp.equipment_id ASC, sp.version ASC, sp.spec_key ASC
     """
     rows = client.execute_read(cypher, params)
 
-    grouped: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
-    for r in rows:
-        key = (str(r.get("equipment_id") or ""), str(r.get("spec_key") or ""))
-        grouped.setdefault(key, []).append(r)
-
-    comparisons: List[Dict[str, Any]] = []
-    for (eq_id, spec_key), versions in grouped.items():
-        if len(versions) >= 2:
-            prev_rec = versions[-2]
-            curr_rec = versions[-1]
-            comparisons.append(
-                {
-                    "equipment_id": eq_id,
-                    "spec_key": spec_key,
-                    "previous_version": prev_rec.get("version"),
-                    "previous_value": prev_rec.get("value"),
-                    "previous_source": prev_rec.get("source_document"),
-                    "previous_status": prev_rec.get("status"),
-                    "latest_version": curr_rec.get("version"),
-                    "latest_value": curr_rec.get("value"),
-                    "latest_source": curr_rec.get("source_document"),
-                    "latest_status": curr_rec.get("status"),
-                    "changed": str(prev_rec.get("value")) != str(curr_rec.get("value")),
-                }
-            )
-        elif equipment_id or filename:
-            rec = versions[0]
-            comparisons.append(
-                {
-                    "equipment_id": eq_id,
-                    "spec_key": spec_key,
-                    "previous_version": None,
-                    "previous_value": None,
-                    "previous_source": None,
-                    "previous_status": None,
-                    "latest_version": rec.get("version"),
-                    "latest_value": rec.get("value"),
-                    "latest_source": rec.get("source_document"),
-                    "latest_status": rec.get("status"),
-                    "changed": False,
-                }
-            )
-
-    doc_clauses = ["d.workspace_id = $workspace_id"] if workspace_id else []
+    doc_clauses = ["coalesce(d.archived, false) = false"]
+    if workspace_id:
+        doc_clauses.append("d.workspace_id = $workspace_id")
     if filename:
         doc_clauses.append("toLower(d.filename) CONTAINS toLower($filename)")
-    doc_where = f"WHERE {' AND '.join(doc_clauses)}" if doc_clauses else ""
+    doc_where = f"WHERE {' AND '.join(doc_clauses)}"
     doc_rows = client.execute_read(
         f"""
         MATCH (d:Document)
         {doc_where}
         RETURN d.id AS document_id, d.filename AS filename, d.document_type AS document_type,
-               d.ingested_at AS ingested_at, d.processing_status AS processing_status
-        ORDER BY d.ingested_at DESC
+               d.ingested_at AS ingested_at, d.processing_status AS processing_status,
+               d.document_version AS document_version
+        ORDER BY d.ingested_at ASC
         """,
         params,
     )
+    doc_meta_by_name: Dict[str, Dict[str, Any]] = {}
+    for d in doc_rows:
+        doc_meta_by_name[str(d.get("filename") or "")] = d
+
+    # Group specifications by equipment_id and version to identify added / removed / changed / conflicting
+    by_eq_ver: Dict[str, Dict[int, Dict[str, Dict[str, Any]]]] = {}
+    for r in rows:
+        eq = str(r.get("equipment_id") or "")
+        ver = int(r.get("version") or 1)
+        sk = str(r.get("spec_key") or "")
+        by_eq_ver.setdefault(eq, {}).setdefault(ver, {})[sk] = r
+
+    comparisons: List[Dict[str, Any]] = []
+    missing_metadata: List[str] = []
+    same_revision_conflict = False
+
+    for eq_id, ver_map in sorted(by_eq_ver.items()):
+        sorted_vers = sorted(ver_map.keys())
+        if len(sorted_vers) >= 2:
+            prev_v = sorted_vers[-2]
+            curr_v = sorted_vers[-1]
+            prev_specs = ver_map[prev_v]
+            curr_specs = ver_map[curr_v]
+            all_keys = sorted(set(prev_specs.keys()) | set(curr_specs.keys()))
+            for sk in all_keys:
+                pr = prev_specs.get(sk)
+                cr = curr_specs.get(sk)
+                if pr and cr:
+                    status_str = str(cr.get("status") or "")
+                    changed = str(pr.get("value")) != str(cr.get("value"))
+                    change_type = "conflicting" if status_str in ("pending_conflict", "rejected_superseded") else ("changed" if changed else "unchanged")
+                    comparisons.append({
+                        "equipment_id": eq_id,
+                        "spec_key": sk,
+                        "previous_version": prev_v,
+                        "previous_value": pr.get("value"),
+                        "previous_source": pr.get("source_document"),
+                        "previous_document_id": (doc_meta_by_name.get(str(pr.get("source_document") or "")) or {}).get("document_id"),
+                        "previous_timestamp": (doc_meta_by_name.get(str(pr.get("source_document") or "")) or {}).get("ingested_at"),
+                        "previous_status": pr.get("status"),
+                        "latest_version": curr_v,
+                        "latest_value": cr.get("value"),
+                        "latest_source": cr.get("source_document"),
+                        "latest_document_id": (doc_meta_by_name.get(str(cr.get("source_document") or "")) or {}).get("document_id"),
+                        "latest_timestamp": (doc_meta_by_name.get(str(cr.get("source_document") or "")) or {}).get("ingested_at"),
+                        "latest_status": cr.get("status"),
+                        "page": cr.get("page"),
+                        "evidence": cr.get("evidence") or pr.get("evidence"),
+                        "change_type": change_type,
+                        "changed": changed or change_type == "conflicting",
+                    })
+                elif cr and not pr:
+                    comparisons.append({
+                        "equipment_id": eq_id,
+                        "spec_key": sk,
+                        "previous_version": prev_v,
+                        "previous_value": None,
+                        "previous_source": None,
+                        "latest_version": curr_v,
+                        "latest_value": cr.get("value"),
+                        "latest_source": cr.get("source_document"),
+                        "latest_document_id": (doc_meta_by_name.get(str(cr.get("source_document") or "")) or {}).get("document_id"),
+                        "latest_timestamp": (doc_meta_by_name.get(str(cr.get("source_document") or "")) or {}).get("ingested_at"),
+                        "latest_status": cr.get("status"),
+                        "page": cr.get("page"),
+                        "evidence": cr.get("evidence"),
+                        "change_type": "added",
+                        "changed": True,
+                    })
+                elif pr and not cr:
+                    comparisons.append({
+                        "equipment_id": eq_id,
+                        "spec_key": sk,
+                        "previous_version": prev_v,
+                        "previous_value": pr.get("value"),
+                        "previous_source": pr.get("source_document"),
+                        "previous_document_id": (doc_meta_by_name.get(str(pr.get("source_document") or "")) or {}).get("document_id"),
+                        "previous_status": pr.get("status"),
+                        "latest_version": curr_v,
+                        "latest_value": None,
+                        "latest_source": None,
+                        "latest_status": "removed",
+                        "page": pr.get("page"),
+                        "evidence": pr.get("evidence"),
+                        "change_type": "removed",
+                        "changed": True,
+                    })
+        else:
+            only_v = sorted_vers[0]
+            for sk, rec in ver_map[only_v].items():
+                comparisons.append({
+                    "equipment_id": eq_id,
+                    "spec_key": sk,
+                    "previous_version": None,
+                    "previous_value": None,
+                    "previous_source": None,
+                    "latest_version": only_v,
+                    "latest_value": rec.get("value"),
+                    "latest_source": rec.get("source_document"),
+                    "latest_document_id": (doc_meta_by_name.get(str(rec.get("source_document") or "")) or {}).get("document_id"),
+                    "latest_timestamp": (doc_meta_by_name.get(str(rec.get("source_document") or "")) or {}).get("ingested_at"),
+                    "latest_status": rec.get("status"),
+                    "page": rec.get("page"),
+                    "evidence": rec.get("evidence"),
+                    "change_type": "single_version",
+                    "changed": False,
+                })
+
+    # Detect ambiguous same-revision documents without distinct version metadata
+    ds_docs = [d for d in doc_rows if str(d.get("document_type") or "") == "datasheet"]
+    if len(ds_docs) >= 2 and not any(c.get("previous_version") is not None for c in comparisons):
+        vers = [d.get("document_version") for d in ds_docs]
+        if len(set(v for v in vers if v is not None)) <= 1:
+            same_revision_conflict = True
+            missing_metadata.append(
+                "Multiple datasheets exist with the same revision/version identifier and no version diff; cannot reliably establish previous vs latest without revision metadata."
+            )
+
+    has_multi_ver = any(c.get("previous_version") is not None for c in comparisons)
+    insufficient_history = (not has_multi_ver) or same_revision_conflict
+    if not rows:
+        missing_metadata.append("No EngineeringSpecification records found in Relate for comparison.")
+    elif not has_multi_ver:
+        missing_metadata.append("Only one revision exists for the matched equipment specifications.")
+
     return {
         "tool": "compare_document_versions",
         "cypher": cypher.strip(),
         "params": params,
         "comparisons": comparisons,
         "documents": doc_rows,
+        "insufficient_history": insufficient_history,
+        "missing_metadata": missing_metadata,
     }
 
 

@@ -5,6 +5,7 @@ import {
   Database,
   FileUp,
   FolderCog,
+  Layers,
   LayoutDashboard,
   LogOut,
   Network,
@@ -16,6 +17,7 @@ const NAV_ITEMS = [
   { id: 'assistant', label: 'AI Assistant', icon: Bot },
   { id: 'graph', label: 'Graph Explorer', icon: Network },
   { id: 'ingestion', label: 'Document Ingestion', icon: FileUp },
+  { id: 'batches', label: 'Batch Review', icon: Layers },
   { id: 'maintenance', label: 'Maintenance', icon: Wrench },
   { id: 'records', label: 'Data & Records', icon: FolderCog },
 ]

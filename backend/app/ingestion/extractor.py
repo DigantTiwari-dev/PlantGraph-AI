@@ -7,6 +7,8 @@ import logging
 import re
 import shutil
 import uuid
+import xml.etree.ElementTree as ET
+import zipfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
@@ -46,8 +48,54 @@ from app.schemas.models import (
 
 logger = logging.getLogger(__name__)
 
-ALLOWED_EXTENSIONS = {".pdf", ".csv", ".json", ".txt", ".xlsx"}
+ALLOWED_EXTENSIONS = {".pdf", ".docx", ".xlsx", ".xls", ".csv", ".txt", ".json", ".dxf", ".svg"}
 MAX_FILE_SIZE_BYTES = 15 * 1024 * 1024  # 15 MB
+
+
+def _extract_docx_text(file_bytes: bytes) -> str:
+    """Extract paragraphs and table text from a .docx OOXML archive without external deps."""
+    with zipfile.ZipFile(io.BytesIO(file_bytes)) as zf:
+        if "word/document.xml" not in zf.namelist():
+            raise ValueError("Invalid DOCX file: missing word/document.xml.")
+        xml_bytes = zf.read("word/document.xml")
+    root = ET.fromstring(xml_bytes)
+    lines: List[str] = []
+    ns = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+    for elem in root.iter():
+        if elem.tag == f"{ns}p":
+            txt = "".join(t.text or "" for t in elem.iter(f"{ns}t")).strip()
+            if txt:
+                lines.append(txt)
+    if not lines:
+        raise ValueError("DOCX document contains no extractable text.")
+    return "\n".join(lines)
+
+
+def _extract_drawing_text(file_bytes: bytes, suffix: str) -> str:
+    """Extract engineering tags and annotations from ASCII DXF or SVG CAD drawings."""
+    raw = file_bytes.decode("utf-8", errors="ignore")
+    if suffix == ".svg":
+        try:
+            root = ET.fromstring(raw)
+            texts = [t.strip() for elem in root.iter() if elem.tag.endswith("text") or elem.tag.endswith("tspan") for t in ["".join(elem.itertext())] if t.strip()]
+            if texts:
+                return "\n".join(texts)
+        except ET.ParseError:
+            pass
+    # DXF ASCII TEXT / MTEXT entities (group code 1 or 3) or fallback printable lines
+    if suffix == ".dxf":
+        lines = raw.splitlines()
+        extracted: List[str] = []
+        i = 0
+        while i + 1 < len(lines):
+            code = lines[i].strip()
+            val = lines[i + 1].strip()
+            if code in ("1", "3") and val and not val.startswith("$"):
+                extracted.append(val)
+            i += 2
+        if extracted:
+            return "\n".join(extracted)
+    return raw
 
 
 def _extract_pdf_text_and_stats(file_bytes: bytes) -> Tuple[str, bool, List[str], str, int]:
@@ -466,12 +514,13 @@ def _dispatch_text_or_pdf_extractor(
             if me.id not in seen_e:
                 entities.append(me)
 
-    # Also detect prose equipment aliases (e.g. "Feed Pump 101") if not already in entities
-    existing_ids = {e.id for e in entities}
-    for prose_ent in detect_prose_entity_aliases(text, filename):
-        if prose_ent.id not in existing_ids and not any(prose_ent.name in e.aliases for e in entities):
-            entities.append(prose_ent)
-            existing_ids.add(prose_ent.id)
+    # Also detect prose equipment aliases (e.g. "Feed Pump 101") in unstructured/report docs
+    if doc_type not in ("datasheet", "line_list"):
+        existing_ids = {e.id for e in entities}
+        for prose_ent in detect_prose_entity_aliases(text, filename):
+            if prose_ent.id not in existing_ids and not any(prose_ent.name in e.aliases for e in entities):
+                entities.append(prose_ent)
+                existing_ids.add(prose_ent.id)
 
     return entities, relationships, maintenance, safety_notes, hazop_items, inspections, sop_steps, warnings
 
@@ -607,6 +656,7 @@ def extract_document_preview(
     existing_equipment: Optional[List[EquipmentSummary]] = None,
     doc_type_override: Optional[str] = None,
     document_version: int = 1,
+    existing_stored_path: Optional[Path] = None,
 ) -> IngestionPreviewResponse:
     suffix = Path(filename).suffix.lower()
     if suffix not in ALLOWED_EXTENSIONS:
@@ -625,10 +675,13 @@ def extract_document_preview(
     raw_name = Path(filename).name
     safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", raw_name).lstrip(".") or "uploaded_file"
     doc_id = f"DOC-{Path(safe_name).stem[:24]}-{uuid.uuid4().hex[:6]}"
-    stored_path = (ws_upload_dir / f"{doc_id}_{safe_name}").resolve()
-    if ws_upload_dir.resolve() not in stored_path.parents:
-        raise ValueError("Invalid filename path.")
-    stored_path.write_bytes(file_bytes)
+    if existing_stored_path is not None:
+        stored_path = Path(existing_stored_path).resolve()
+    else:
+        stored_path = (ws_upload_dir / f"{doc_id}_{safe_name}").resolve()
+        if ws_upload_dir.resolve() not in stored_path.parents:
+            raise ValueError("Invalid filename path.")
+        stored_path.write_bytes(file_bytes)
 
     ocr_used = False
     warnings: List[str] = []
@@ -700,18 +753,28 @@ def extract_document_preview(
         )
         doc_type = doc_type_override or csv_dtype
         warnings.extend(parse_warnings)
-    elif suffix == ".xlsx":
-        (
-            extracted_text,
-            entities,
-            relationships,
-            maintenance,
-            safety_notes,
-            xl_dtype,
-            parse_warnings,
-            hdrs,
-        ) = _parse_excel_content(file_bytes, safe_name)
-        extraction_method = "openpyxl_excel_parser"
+    elif suffix in (".xlsx", ".xls"):
+        if suffix == ".xls":
+            try:
+                extracted_text = file_bytes.decode("utf-8")
+                entities, relationships, maintenance, safety_notes, xl_dtype, parse_warnings, hdrs = _parse_csv_content(
+                    extracted_text, safe_name
+                )
+                extraction_method = "xls_text_fallback_parser"
+            except Exception as exc:
+                raise ValueError("Legacy binary .xls format requires conversion to .xlsx or .csv.") from exc
+        else:
+            (
+                extracted_text,
+                entities,
+                relationships,
+                maintenance,
+                safety_notes,
+                xl_dtype,
+                parse_warnings,
+                hdrs,
+            ) = _parse_excel_content(file_bytes, safe_name)
+            extraction_method = "openpyxl_excel_parser"
         classification = classify_document(
             filename=safe_name,
             text=extracted_text,
@@ -719,6 +782,37 @@ def extract_document_preview(
             table_headers=hdrs,
         )
         doc_type = doc_type_override or xl_dtype
+        warnings.extend(parse_warnings)
+    elif suffix == ".docx":
+        extracted_text = _extract_docx_text(file_bytes)
+        extraction_method = "docx_ooxml_parser"
+        classification = classify_document(filename=safe_name, text=extracted_text, suffix=suffix)
+        doc_type = doc_type_override or classification.document_type
+        (
+            entities,
+            relationships,
+            maintenance,
+            safety_notes,
+            hazop_items,
+            inspections,
+            sop_steps,
+            parse_warnings,
+        ) = _dispatch_text_or_pdf_extractor(
+            doc_type=doc_type,
+            filename=safe_name,
+            text=extracted_text,
+            file_bytes=None,
+            is_pdf=False,
+        )
+        warnings.extend(parse_warnings)
+    elif suffix in (".dxf", ".svg"):
+        extracted_text = _extract_drawing_text(file_bytes, suffix)
+        extraction_method = f"{suffix.lstrip('.')}_drawing_parser"
+        classification = classify_document(filename=safe_name, text=extracted_text, suffix=suffix, pdf_drawing_count=10)
+        doc_type = doc_type_override or "pid"
+        entities, relationships, safety_notes, parse_warnings = extract_pid(
+            filename=safe_name, text=extracted_text, file_bytes=None, is_pdf=False
+        )
         warnings.extend(parse_warnings)
     else:  # .txt
         extracted_text = file_bytes.decode("utf-8")

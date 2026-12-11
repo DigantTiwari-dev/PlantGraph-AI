@@ -23,3 +23,8 @@ data/
 # OS
 .DS_Store
 Thumbs.db
+
+
+PROMPTS_HISTORY.md
+demo
+journey.md

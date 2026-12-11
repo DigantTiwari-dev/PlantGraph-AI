@@ -114,10 +114,19 @@ export async function fetchGraph(options = {}) {
     include_maintenance = true,
     include_pipelines = false,
     include_safety = true,
+    limit = null,
+    search = null,
+    focus_id = null,
+    depth = 2,
   } = options
-  const { data } = await api.get('/api/graph', {
-    params: { include_documents, include_maintenance, include_pipelines, include_safety },
-  })
+  const params = { include_documents, include_maintenance, include_pipelines, include_safety }
+  if (limit) params.limit = limit
+  if (search) params.search = search
+  if (focus_id) {
+    params.focus_id = focus_id
+    params.depth = depth
+  }
+  const { data } = await api.get('/api/graph', { params })
   return data
 }
 
@@ -128,10 +137,28 @@ export async function fetchGraphPath(source, target) {
   return data
 }
 
+export async function fetchAgentStatus() {
+  const { data } = await api.get('/api/agent/status')
+  return data
+}
+
 export async function queryAgent(question, threadId = null) {
   const payload = threadId ? { question, thread_id: threadId } : { question }
-  const { data } = await api.post('/api/agent/query', payload)
-  return data
+  try {
+    const { data } = await api.post('/api/agent/query', payload, { timeout: 45000 })
+    if (!data || typeof data.answer !== 'string' || !data.answer.trim()) {
+      throw new Error('The assistant returned an empty response. Please retry.')
+    }
+    return data
+  } catch (err) {
+    if (err.code === 'ECONNABORTED') {
+      throw new Error('AI Assistant request timed out waiting for a response. Please retry.')
+    }
+    if (!err.response && err.request) {
+      throw new Error('Unable to reach the PlantGraph AI backend server. Ensure the backend is running on port 8000 and retry.')
+    }
+    throw err
+  }
 }
 
 export async function fetchAgentThreads() {
@@ -257,6 +284,98 @@ export async function confirmAgentAction(payload) {
 
 export async function fetchAuditLogs(limit = 100) {
   const { data } = await api.get('/api/audit', { params: { limit } })
+  return data
+}
+
+// Edit 5 — Batch Processing, AI Review & Bulk Approval
+export async function fetchBatchConfig() {
+  const { data } = await api.get('/api/batches/config')
+  return data
+}
+
+export async function fetchBatchQueueStatus() {
+  const { data } = await api.get('/api/batches/queue/status')
+  return data
+}
+
+export async function createBatchJob() {
+  const { data } = await api.post('/api/batches/create')
+  return data
+}
+
+export async function appendBatchFiles(batchId, files, options = {}) {
+  const opts = typeof options === 'function' ? { onUploadProgress: options } : options || {}
+  const formData = new FormData()
+  for (const file of files) {
+    formData.append('files', file)
+  }
+  const params = {}
+  if (Array.isArray(opts.idempotencyKeys) && opts.idempotencyKeys.length > 0) {
+    params.idempotency_keys = opts.idempotencyKeys.join(',')
+  }
+  const { data } = await api.post(`/api/batches/${encodeURIComponent(batchId)}/files`, formData, {
+    headers: { 'Content-Type': 'multipart/form-data' },
+    params,
+    timeout: 120000,
+    onUploadProgress: opts.onUploadProgress,
+  })
+  return data
+}
+
+export async function fetchBatches() {
+  const { data } = await api.get('/api/batches')
+  return data
+}
+
+export async function fetchBatchDetail(batchId, status = null) {
+  const params = status ? { status } : {}
+  const { data } = await api.get(`/api/batches/${encodeURIComponent(batchId)}`, { params })
+  return data
+}
+
+export async function fetchBatchDocument(batchId, docRecordId) {
+  const { data } = await api.get(
+    `/api/batches/${encodeURIComponent(batchId)}/documents/${encodeURIComponent(docRecordId)}`
+  )
+  return data
+}
+
+export async function resolveBatchDocument(batchId, docRecordId, previewPayload, clearDuplicate = false) {
+  const { data } = await api.post(
+    `/api/batches/${encodeURIComponent(batchId)}/documents/${encodeURIComponent(docRecordId)}/resolve`,
+    previewPayload,
+    { params: { clear_duplicate: clearDuplicate } }
+  )
+  return data
+}
+
+export async function previewBatchApproval(batchId, payload) {
+  const { data } = await api.post(
+    `/api/batches/${encodeURIComponent(batchId)}/approve-preview`,
+    payload
+  )
+  return data
+}
+
+export async function approveBatch(batchId, payload) {
+  const { data } = await api.post(`/api/batches/${encodeURIComponent(batchId)}/approve`, payload, {
+    timeout: 180000,
+  })
+  return data
+}
+
+export async function retryFailedBatch(batchId) {
+  const { data } = await api.post(`/api/batches/${encodeURIComponent(batchId)}/retry-failed`)
+  return data
+}
+
+export async function rejectBatchDocs(batchId, payload) {
+  const { data } = await api.post(`/api/batches/${encodeURIComponent(batchId)}/reject`, payload)
+  return data
+}
+
+export async function resumeBatchJob(batchId) {
+  const { data } = await api.post(`/api/batches/${encodeURIComponent(batchId)}/resume`)
   return data
 }
 

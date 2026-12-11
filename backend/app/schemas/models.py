@@ -138,15 +138,25 @@ class AgentStep(BaseModel):
     tool: str
     summary: str
     cypher: Optional[str] = None
+    status: str = "succeeded"  # planned | executed | succeeded | failed
+    stage: str = "executed"  # planned | executed
+    duration_ms: Optional[int] = None
+    error: Optional[str] = None
 
 
 class EvidenceReference(BaseModel):
-    type: str  # equipment, maintenance, document, relationship, safety
+    type: str  # equipment, maintenance, document, relationship, safety, hazop, inspection, specification, document_chunk
     id: str
     title: str
     detail: str
     source_document: Optional[str] = None
     page: Optional[int] = None
+    confidence_tier: str = "verified_graph"  # verified_graph | extracted_document | agent_memory | unverified
+    equipment_tag: Optional[str] = None
+    property_name: Optional[str] = None
+    value: Optional[str] = None
+    revision: Optional[int] = None
+    verification_status: str = "verified"
 
 
 class AgentMemoryItem(BaseModel):
@@ -205,7 +215,10 @@ class AgentQueryResponse(BaseModel):
     conversation_turns: int = 1
     mode: str  # "llm" or "deterministic_fallback"
     needs_clarification: bool = False
+    error_category: Optional[str] = None
     plan: List[str] = Field(default_factory=list)
+    graph_paths: List[Dict[str, Any]] = Field(default_factory=list)
+    version_comparison: List[Dict[str, Any]] = Field(default_factory=list)
     pending_action: Optional[PendingActionPreview] = None
     steps: List[AgentStep]
     cypher_queries: List[str]
@@ -388,6 +401,7 @@ class SpecificationConflictItem(BaseModel):
     incoming_page: Optional[int] = None
     evidence: str = ""
     resolution: str = "pending"  # pending | keep_existing | accept_incoming
+    approved: Optional[bool] = None
 
 
 class SafetyNoteItem(BaseModel):
@@ -569,3 +583,127 @@ class AuditLogItem(BaseModel):
     status: str
     details: str = ""
     created_at: str = ""
+
+
+class BatchReviewDimension(BaseModel):
+    name: str
+    status: str = "pass"  # pass | warn | fail
+    findings: List[str] = Field(default_factory=list)
+
+
+class BatchAiReviewResult(BaseModel):
+    eligible_for_bulk_approval: bool = False
+    overall_status: str = "needs_attention"  # ready_for_approval | needs_attention | failed
+    classification_confidence: float = 0.0
+    dimensions: List[BatchReviewDimension] = Field(default_factory=list)
+    blocking_reasons: List[str] = Field(default_factory=list)
+    warnings: List[str] = Field(default_factory=list)
+    summary: str = ""
+    reviewed_by: str = "deterministic_batch_reviewer"
+
+
+class BatchDocumentItem(BaseModel):
+    doc_record_id: str
+    batch_id: str
+    filename: str
+    file_hash: str
+    file_size_bytes: int = 0
+    status: str = "Uploaded"
+    last_stage: str = "uploaded"
+    retry_count: int = 0
+    duration_ms: int = 0
+    failure_reason: Optional[str] = None
+    rejection_reason: Optional[str] = None
+    is_duplicate: bool = False
+    duplicate_of_id: Optional[str] = None
+    document_id: Optional[str] = None
+    document_type: Optional[str] = None
+    eligible_for_bulk_approval: bool = False
+    entity_count: int = 0
+    relationship_count: int = 0
+    maintenance_count: int = 0
+    conflict_count: int = 0
+    review: Optional[BatchAiReviewResult] = None
+    preview: Optional[IngestionPreviewResponse] = None
+    created_at: str = ""
+    updated_at: str = ""
+    approved_at: Optional[str] = None
+
+
+class BatchCounts(BaseModel):
+    total_uploaded: int = 0
+    queued: int = 0
+    processing: int = 0
+    completed: int = 0
+    ready_for_approval: int = 0
+    needs_attention: int = 0
+    failed: int = 0
+    duplicates: int = 0
+    conflicting_specs: int = 0
+    approved: int = 0
+    rejected: int = 0
+
+
+class BatchJobSummary(BaseModel):
+    batch_id: str
+    workspace_id: str
+    status: str = "queued"
+    counts: BatchCounts = Field(default_factory=BatchCounts)
+    progress_percent: float = 0.0
+    created_at: str = ""
+    updated_at: str = ""
+    completed_at: Optional[str] = None
+    last_error: Optional[str] = None
+
+
+class BatchDetailResponse(BaseModel):
+    batch: BatchJobSummary
+    documents: List[BatchDocumentItem] = Field(default_factory=list)
+
+
+class BatchApprovePreviewRequest(BaseModel):
+    mode: str = "all_eligible"  # all_eligible | selected
+    doc_record_ids: List[str] = Field(default_factory=list)
+
+
+class BatchApprovePreviewResponse(BaseModel):
+    batch_id: str
+    workspace_id: str
+    mode: str
+    eligible_count: int = 0
+    excluded_count: int = 0
+    total_entities: int = 0
+    total_relationships: int = 0
+    total_maintenance: int = 0
+    warnings: List[str] = Field(default_factory=list)
+    eligible_doc_ids: List[str] = Field(default_factory=list)
+    excluded_docs: List[Dict[str, str]] = Field(default_factory=list)
+
+
+class BatchApproveRequest(BaseModel):
+    mode: str = "all_eligible"  # all_eligible | selected
+    doc_record_ids: List[str] = Field(default_factory=list)
+    confirm: bool = True
+
+
+class BatchApproveResultItem(BaseModel):
+    doc_record_id: str
+    filename: str
+    status: str  # approved | failed | skipped
+    error: Optional[str] = None
+    ingested_entities: int = 0
+    ingested_relationships: int = 0
+
+
+class BatchApproveResponse(BaseModel):
+    batch_id: str
+    status: str
+    approved_count: int = 0
+    failed_count: int = 0
+    skipped_count: int = 0
+    results: List[BatchApproveResultItem] = Field(default_factory=list)
+
+
+class BatchRejectRequest(BaseModel):
+    doc_record_ids: List[str] = Field(default_factory=list)
+    reason: str = Field(..., min_length=3, max_length=500)

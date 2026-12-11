@@ -1,13 +1,18 @@
 from __future__ import annotations
 
 from typing import List, Optional
+import logging
+import uuid
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
 
 from app.agent.checkpointing import get_checkpointer
 from app.agent.graph_agent import run_agent_query
+from app.agent.llm_provider import get_active_provider, has_llm_configured, redact_secret
 from app.agent.memory import delete_memory, list_memories, store_memory_record, update_memory
 from app.auth.dependencies import get_current_user
+from app.config import settings
 from app.database.relate_client import RelateDatabaseError, relate_client
+from app.ingestion.extractor import ALLOWED_EXTENSIONS, MAX_FILE_SIZE_BYTES
 from app.schemas.models import (
     ActionExecuteRequest,
     ActionExecuteResponse,
@@ -19,6 +24,14 @@ from app.schemas.models import (
     AgentQueryRequest,
     AgentQueryResponse,
     AuditLogItem,
+    BatchApprovePreviewRequest,
+    BatchApprovePreviewResponse,
+    BatchApproveRequest,
+    BatchApproveResponse,
+    BatchDetailResponse,
+    BatchDocumentItem,
+    BatchJobSummary,
+    BatchRejectRequest,
     ConversationHistoryResponse,
     ConversationThreadItem,
     DashboardStatsResponse,
@@ -38,8 +51,10 @@ from app.schemas.models import (
 )
 from app.services import plant_service, record_management
 from app.services.audit_service import audit_store
+from app.services.batch_service import QueueBackpressureError, batch_manager
 
 router = APIRouter(prefix="/api")
+logger = logging.getLogger("plantgraph.api")
 
 
 @router.get("/health")
@@ -121,6 +136,10 @@ def get_graph(
     include_maintenance: bool = Query(default=True),
     include_pipelines: bool = Query(default=False),
     include_safety: bool = Query(default=True),
+    limit: Optional[int] = Query(default=None, ge=10, le=2000),
+    search: Optional[str] = Query(default=None),
+    focus_id: Optional[str] = Query(default=None),
+    depth: int = Query(default=2, ge=1, le=4),
     current_user: UserProfile = Depends(get_current_user),
 ):
     try:
@@ -130,6 +149,10 @@ def get_graph(
             include_pipelines=include_pipelines,
             include_safety=include_safety,
             workspace_id=current_user.workspace_id,
+            limit=limit,
+            search=search,
+            focus_id=focus_id,
+            depth=depth,
         )
     except RelateDatabaseError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
@@ -151,22 +174,54 @@ def get_graph_path(
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 
+@router.get("/agent/status")
+def get_agent_status(current_user: UserProfile = Depends(get_current_user)):
+    provider = get_active_provider()
+    return {
+        "provider": provider,
+        "model": settings.openai_model if provider == "openai" else settings.gemini_model,
+        "llm_configured": has_llm_configured(),
+        "fallback_mode": "deterministic_relate",
+    }
+
+
 @router.post("/agent/query", response_model=AgentQueryResponse)
 def query_agent(
     payload: AgentQueryRequest,
     current_user: UserProfile = Depends(get_current_user),
 ):
+    request_id = uuid.uuid4().hex[:10]
     try:
-        return run_agent_query(
+        res = run_agent_query(
             payload.question,
             workspace_id=current_user.workspace_id,
             user_id=current_user.id,
             thread_id=payload.thread_id,
         )
+        if not (res.answer or "").strip():
+            res.answer = "No response text was generated. Please try rephrasing your question."
+        return res
+    except HTTPException:
+        raise
     except PermissionError as exc:
+        logger.warning("[%s] Agent permission error: %s", request_id, exc)
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     except RelateDatabaseError as exc:
-        raise HTTPException(status_code=503, detail=f"Relate query failed: {exc}") from exc
+        logger.error("[%s] Relate database error in agent query: %s", request_id, exc)
+        raise HTTPException(
+            status_code=503,
+            detail=f"Relate database is temporarily unavailable (ref: {request_id}).",
+        ) from exc
+    except Exception as exc:
+        safe_err = redact_secret(
+            redact_secret(str(exc), settings.gemini_api_key),
+            settings.openai_api_key,
+        )
+        logger.exception("[%s] Unexpected agent error: %s", request_id, safe_err)
+        raise HTTPException(
+            status_code=500,
+            detail=f"AI Assistant encountered an unexpected error (ref: {request_id}). Please retry.",
+        ) from exc
 
 
 @router.get("/agent/threads", response_model=list[ConversationThreadItem])
@@ -600,3 +655,232 @@ def get_audit_logs(
     current_user: UserProfile = Depends(get_current_user),
 ):
     return audit_store.list_audit_logs(workspace_id=current_user.workspace_id, limit=limit)
+
+
+@router.get("/batches/config")
+def get_batch_upload_config(current_user: UserProfile = Depends(get_current_user)):
+    return {
+        "upload_chunk_size": max(1, int(settings.batch_upload_chunk_size or 25)),
+        "max_concurrent_uploads": max(1, int(settings.batch_max_concurrent_uploads or 3)),
+        "worker_count": max(1, int(settings.batch_worker_count or 2)),
+        "max_inflight_queue": max(10, int(settings.batch_max_inflight_queue or 1000)),
+        "max_file_size_bytes": MAX_FILE_SIZE_BYTES,
+        "allowed_extensions": sorted(ALLOWED_EXTENSIONS),
+        "unlimited_file_count": True,
+    }
+
+
+@router.get("/batches/queue/status")
+def get_batch_queue_status(current_user: UserProfile = Depends(get_current_user)):
+    return batch_manager.get_queue_status(workspace_id=current_user.workspace_id)
+
+
+@router.post("/batches/create")
+def create_batch_job(current_user: UserProfile = Depends(get_current_user)):
+    batch_id = batch_manager.create_batch(
+        workspace_id=current_user.workspace_id,
+        user_id=current_user.id,
+        user_email=current_user.email,
+    )
+    return {"batch_id": batch_id, "status": "queued"}
+
+
+@router.post("/batches/upload", response_model=BatchDetailResponse)
+async def upload_batch_documents(
+    files: List[UploadFile] = File(...),
+    current_user: UserProfile = Depends(get_current_user),
+):
+    if not files:
+        raise HTTPException(status_code=400, detail="No files provided.")
+    batch_id = batch_manager.create_batch(
+        workspace_id=current_user.workspace_id,
+        user_id=current_user.id,
+        user_email=current_user.email,
+    )
+    try:
+        await batch_manager.add_streamed_files_to_batch(
+            batch_id=batch_id,
+            workspace_id=current_user.workspace_id,
+            user_id=current_user.id,
+            upload_files=files,
+            enqueue=True,
+        )
+    except QueueBackpressureError as exc:
+        raise HTTPException(
+            status_code=429,
+            detail=str(exc),
+            headers={"Retry-After": str(exc.retry_after)},
+        ) from exc
+    detail = batch_manager.get_batch_detail(batch_id=batch_id, workspace_id=current_user.workspace_id)
+    if detail is None:
+        raise HTTPException(status_code=500, detail="Batch creation failed.")
+    return detail
+
+
+@router.post("/batches/{batch_id}/files", response_model=BatchDetailResponse)
+async def append_batch_files(
+    batch_id: str,
+    files: List[UploadFile] = File(...),
+    idempotency_keys: Optional[str] = Query(default=None),
+    current_user: UserProfile = Depends(get_current_user),
+):
+    if not files:
+        raise HTTPException(status_code=400, detail="No files provided.")
+    parsed_keys = [k.strip() for k in idempotency_keys.split(",")] if idempotency_keys else None
+    try:
+        await batch_manager.add_streamed_files_to_batch(
+            batch_id=batch_id,
+            workspace_id=current_user.workspace_id,
+            user_id=current_user.id,
+            upload_files=files,
+            idempotency_keys=parsed_keys,
+            enqueue=True,
+        )
+    except QueueBackpressureError as exc:
+        raise HTTPException(
+            status_code=429,
+            detail=str(exc),
+            headers={"Retry-After": str(exc.retry_after)},
+        ) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    detail = batch_manager.get_batch_detail(batch_id=batch_id, workspace_id=current_user.workspace_id)
+    if detail is None:
+        raise HTTPException(status_code=404, detail=f"Batch '{batch_id}' not found.")
+    return detail
+
+
+@router.get("/batches", response_model=list[BatchJobSummary])
+def list_batches(current_user: UserProfile = Depends(get_current_user)):
+    return batch_manager.list_batches(workspace_id=current_user.workspace_id)
+
+
+@router.get("/batches/{batch_id}", response_model=BatchDetailResponse)
+def get_batch_detail(
+    batch_id: str,
+    status: Optional[str] = Query(default=None),
+    current_user: UserProfile = Depends(get_current_user),
+):
+    detail = batch_manager.get_batch_detail(
+        batch_id=batch_id,
+        workspace_id=current_user.workspace_id,
+        status_filter=status,
+    )
+    if detail is None:
+        raise HTTPException(status_code=404, detail=f"Batch '{batch_id}' not found.")
+    return detail
+
+
+@router.get("/batches/{batch_id}/documents/{doc_record_id}", response_model=BatchDocumentItem)
+def get_batch_document(
+    batch_id: str,
+    doc_record_id: str,
+    current_user: UserProfile = Depends(get_current_user),
+):
+    doc = batch_manager.get_batch_document_detail(
+        batch_id=batch_id,
+        doc_record_id=doc_record_id,
+        workspace_id=current_user.workspace_id,
+    )
+    if doc is None:
+        raise HTTPException(status_code=404, detail=f"Batch document '{doc_record_id}' not found.")
+    return doc
+
+
+@router.post("/batches/{batch_id}/documents/{doc_record_id}/resolve", response_model=BatchDocumentItem)
+def resolve_batch_document(
+    batch_id: str,
+    doc_record_id: str,
+    payload: IngestionPreviewResponse,
+    clear_duplicate: bool = Query(default=False),
+    current_user: UserProfile = Depends(get_current_user),
+):
+    doc = batch_manager.update_batch_document_resolution(
+        batch_id=batch_id,
+        doc_record_id=doc_record_id,
+        workspace_id=current_user.workspace_id,
+        updated_preview=payload,
+        clear_duplicate=clear_duplicate,
+    )
+    if doc is None:
+        raise HTTPException(status_code=404, detail=f"Batch document '{doc_record_id}' not found.")
+    return doc
+
+
+@router.post("/batches/{batch_id}/approve-preview", response_model=BatchApprovePreviewResponse)
+def preview_batch_approval(
+    batch_id: str,
+    payload: BatchApprovePreviewRequest,
+    current_user: UserProfile = Depends(get_current_user),
+):
+    res = batch_manager.preview_bulk_approval(
+        batch_id=batch_id,
+        workspace_id=current_user.workspace_id,
+        req=payload,
+    )
+    if res is None:
+        raise HTTPException(status_code=404, detail=f"Batch '{batch_id}' not found.")
+    return res
+
+
+@router.post("/batches/{batch_id}/approve", response_model=BatchApproveResponse)
+def approve_batch(
+    batch_id: str,
+    payload: BatchApproveRequest,
+    current_user: UserProfile = Depends(get_current_user),
+):
+    try:
+        res = batch_manager.approve_batch_documents(
+            batch_id=batch_id,
+            workspace_id=current_user.workspace_id,
+            user_id=current_user.id,
+            user_email=current_user.email,
+            req=payload,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RelateDatabaseError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    if res is None:
+        raise HTTPException(status_code=404, detail=f"Batch '{batch_id}' not found.")
+    return res
+
+
+@router.post("/batches/{batch_id}/retry-failed")
+def retry_failed_batch(
+    batch_id: str,
+    current_user: UserProfile = Depends(get_current_user),
+):
+    retried = batch_manager.retry_failed_documents(
+        batch_id=batch_id,
+        workspace_id=current_user.workspace_id,
+    )
+    return {"batch_id": batch_id, "retried_count": len(retried), "retried_doc_ids": retried}
+
+
+@router.post("/batches/{batch_id}/reject")
+def reject_batch_docs(
+    batch_id: str,
+    payload: BatchRejectRequest,
+    current_user: UserProfile = Depends(get_current_user),
+):
+    cnt = batch_manager.reject_documents(
+        batch_id=batch_id,
+        workspace_id=current_user.workspace_id,
+        req=payload,
+    )
+    return {"batch_id": batch_id, "rejected_count": cnt}
+
+
+@router.post("/batches/{batch_id}/resume")
+def resume_batch_jobs(
+    batch_id: str,
+    current_user: UserProfile = Depends(get_current_user),
+):
+    detail = batch_manager.get_batch_detail(batch_id=batch_id, workspace_id=current_user.workspace_id)
+    if detail is None:
+        raise HTTPException(status_code=404, detail=f"Batch '{batch_id}' not found.")
+    resumed = batch_manager.recover_interrupted_batches()
+    return {"batch_id": batch_id, "resumed_count": resumed}

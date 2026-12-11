@@ -110,7 +110,17 @@ def classify_document(
         add("datasheet", 0.50, "Datasheet heading/code")
     ds_fields = sum(
         1
-        for kw in ("manufacturer:", "rated flow", "capacity:", "design pressure", "design temperature", "material:")
+        for kw in (
+            "equipment:",
+            "manufacturer:",
+            "rated flow",
+            "flow rate",
+            "capacity:",
+            "design pressure",
+            "design temperature",
+            "material:",
+            "type:",
+        )
         if kw in lower
     )
     if ds_fields >= 2:

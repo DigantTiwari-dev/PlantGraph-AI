@@ -4,6 +4,7 @@ import DashboardPage from './pages/DashboardPage'
 import AssistantPage from './pages/AssistantPage'
 import GraphExplorerPage from './pages/GraphExplorerPage'
 import IngestionPage from './pages/IngestionPage'
+import BatchReviewPage from './pages/BatchReviewPage'
 import MaintenancePage from './pages/MaintenancePage'
 import RecordsManagerPage from './pages/RecordsManagerPage'
 import AuthPage from './pages/AuthPage'
@@ -133,6 +134,7 @@ export default function App() {
           />
         )}
         {activePage === 'ingestion' && <IngestionPage onGraphUpdated={refreshHealth} />}
+        {activePage === 'batches' && <BatchReviewPage onGraphUpdated={refreshHealth} />}
         {activePage === 'maintenance' && (
           <MaintenancePage onInspectEquipment={handleInspectEquipment} />
         )}

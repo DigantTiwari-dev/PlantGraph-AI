@@ -1,17 +1,20 @@
 import React, { useEffect, useMemo, useState } from 'react'
 import {
   AlertTriangle,
+  Box,
   Expand,
   FileText,
   Filter,
   GitBranch,
   History,
+  Network,
   RefreshCw,
   Search,
   X,
 } from 'lucide-react'
 import { fetchEquipmentConnections, fetchEquipmentDetail, fetchGraph } from '../services/api'
 import GraphCanvas from '../components/GraphCanvas'
+import GraphCanvas3D from '../components/GraphCanvas3D'
 import { SeverityBadge, StatusBadge } from '../components/StatusBadge'
 
 const TYPE_FILTERS = [
@@ -36,6 +39,9 @@ export default function GraphExplorerPage({
   onClearHighlights,
 }) {
   const [graphData, setGraphData] = useState(null)
+  const [viewMode, setViewMode] = useState('2d') // '2d' | '3d'
+  const [nodeLimit, setNodeLimit] = useState(180)
+  const [focusId, setFocusId] = useState(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState(null)
   const [searchTerm, setSearchTerm] = useState('')
@@ -77,6 +83,9 @@ export default function GraphExplorerPage({
         include_documents: includeDocs,
         include_maintenance: includeMaint,
         include_safety: includeSafety,
+        limit: nodeLimit,
+        focus_id: focusId || undefined,
+        depth: 2,
       })
       setGraphData(data)
     } catch (err) {
@@ -88,7 +97,7 @@ export default function GraphExplorerPage({
 
   useEffect(() => {
     loadGraph()
-  }, [includeDocs, includeMaint, includeSafety])
+  }, [includeDocs, includeMaint, includeSafety, nodeLimit, focusId])
 
   const handleSelectNode = async (node) => {
     setSelectedEdge(null)
@@ -143,7 +152,46 @@ export default function GraphExplorerPage({
             Explore live equipment topology, maintenance records, and document provenance from Relate.
           </p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          {/* Synchronized 2D / 3D View Toggle */}
+          <div className="inline-flex rounded-lg bg-[#090e1a] border border-slate-700 p-0.5">
+            <button
+              type="button"
+              onClick={() => setViewMode('2d')}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium cursor-pointer transition-colors ${
+                viewMode === '2d'
+                  ? 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/40'
+                  : 'text-slate-400 hover:text-slate-200 border border-transparent'
+              }`}
+            >
+              <Network className="w-3.5 h-3.5" />
+              <span>2D View</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewMode('3d')}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium cursor-pointer transition-colors ${
+                viewMode === '3d'
+                  ? 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/40'
+                  : 'text-slate-400 hover:text-slate-200 border border-transparent'
+              }`}
+            >
+              <Box className="w-3.5 h-3.5" />
+              <span>3D View</span>
+            </button>
+          </div>
+
+          {focusId && (
+            <button
+              type="button"
+              onClick={() => setFocusId(null)}
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-amber-500/15 border border-amber-500/40 text-xs font-medium text-amber-300 cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" />
+              Exit Neighborhood ({focusId})
+            </button>
+          )}
+
           {(highlightedNodeIds.length > 0 || highlightedEdgeIds.length > 0) && (
             <button
               onClick={onClearHighlights}
@@ -229,8 +277,29 @@ export default function GraphExplorerPage({
             />
             Active Issues
           </label>
+          <label className="flex items-center gap-1.5 text-slate-400">
+            <span>Cap:</span>
+            <select
+              value={nodeLimit}
+              onChange={(e) => setNodeLimit(Number(e.target.value))}
+              className="rounded bg-[#090e1a] border border-slate-700 px-2 py-1 text-xs text-slate-200"
+            >
+              <option value={80}>80 nodes</option>
+              <option value={180}>180 nodes</option>
+              <option value={400}>400 nodes</option>
+            </select>
+          </label>
         </div>
       </div>
+
+      {graphData?.metadata?.truncated && (
+        <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-200 flex flex-wrap items-center justify-between gap-2">
+          <span>
+            Large graph safeguard active: displaying {graphData.metadata.node_count} of{' '}
+            {graphData.metadata.total_nodes} workspace nodes. Increase the node cap, filter by type, or click a node and choose &quot;Focus Neighborhood&quot;.
+          </span>
+        </div>
+      )}
 
       {error && (
         <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 p-4 text-sm text-rose-200">
@@ -244,6 +313,18 @@ export default function GraphExplorerPage({
             <div className="h-[600px] rounded-xl border border-slate-800 bg-[#070b14] flex items-center justify-center text-slate-400 text-sm">
               Loading graph from Relate...
             </div>
+          ) : viewMode === '3d' ? (
+            <GraphCanvas3D
+              graphData={filteredGraph}
+              highlightedNodeIds={highlightedNodeIds}
+              highlightedEdgeIds={highlightedEdgeIds}
+              highlightActiveIssues={highlightIssues}
+              selectedNodeId={selectedNode?.id}
+              selectedEdgeId={selectedEdge?.id}
+              onSelectNode={handleSelectNode}
+              onSelectEdge={handleSelectEdge}
+              heightClass="h-[600px]"
+            />
           ) : (
             <GraphCanvas
               graphData={filteredGraph}
@@ -293,14 +374,24 @@ export default function GraphExplorerPage({
                     </span>
                   ))}
                   {selectedNode.node_category === 'Equipment' && (
-                    <button
-                      type="button"
-                      onClick={() => handleExpandConnections(selectedNode.id)}
-                      className="ml-auto inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded bg-cyan-500/15 border border-cyan-500/40 text-cyan-300 hover:bg-cyan-500/25 cursor-pointer"
-                    >
-                      <Expand className="w-3 h-3" />
-                      <span>Expand Connected</span>
-                    </button>
+                    <div className="ml-auto flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => handleExpandConnections(selectedNode.id)}
+                        className="inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded bg-cyan-500/15 border border-cyan-500/40 text-cyan-300 hover:bg-cyan-500/25 cursor-pointer"
+                      >
+                        <Expand className="w-3 h-3" />
+                        <span>Expand Connected</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setFocusId(selectedNode.id)}
+                        className="inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded bg-slate-800 border border-slate-700 text-slate-200 hover:border-cyan-500/50 cursor-pointer"
+                      >
+                        <GitBranch className="w-3 h-3" />
+                        <span>2-Hop Subgraph</span>
+                      </button>
+                    </div>
                   )}
                 </div>
 

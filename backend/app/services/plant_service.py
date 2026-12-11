@@ -90,6 +90,27 @@ def seed_demo_for_workspace(
     )
 
 
+def _extract_revision_ordinal(file_bytes: bytes) -> Optional[int]:
+    """Parse an explicit document revision marker like 'Revision: Rev B' or 'Rev 2'."""
+    import re
+
+    text = file_bytes[:4096].decode("utf-8", errors="ignore")
+    m = re.search(
+        r"(?im)^\s*(?:rev(?:ision)?|doc(?:ument)?\s*rev(?:ision)?)\s*[:\-]\s*(?:rev\.?\s*)?([A-Za-z0-9._-]+)",
+        text,
+    )
+    if not m:
+        m = re.search(r"\bREV(?:ISION)?\.?\s*([A-Z]|\d+)\b", text)
+    if not m:
+        return None
+    token = m.group(1).strip().upper()
+    if token.isdigit():
+        return max(1, int(token))
+    if len(token) == 1 and "A" <= token <= "Z":
+        return (ord(token) - ord("A")) + 1
+    return None
+
+
 def preview_uploaded_document(
     filename: str,
     file_bytes: bytes,
@@ -101,7 +122,11 @@ def preview_uploaded_document(
 ) -> IngestionPreviewResponse:
     existing_eq = list_equipment(client, workspace_id=workspace_id)
     prior_docs = [d for d in list_documents(client, workspace_id=workspace_id) if d.filename == Path(filename).name]
-    next_version = len(prior_docs) + 1
+    if prior_docs:
+        next_version = len(prior_docs) + 1
+    else:
+        explicit_rev = _extract_revision_ordinal(file_bytes)
+        next_version = explicit_rev if explicit_rev is not None else 1
     preview = extract_document_preview(
         filename=filename,
         file_bytes=file_bytes,
@@ -259,14 +284,18 @@ def confirm_ingestion(
             matched_key = existing_norm_keys.get(norm_k, raw_k)
             if matched_key in merged_specs and str(merged_specs[matched_key]).strip().lower() != str(in_val).strip().lower():
                 conf = conflict_map.get((ent.id, norm_k))
-                res = conf.resolution if conf else "pending"
+                if conf and conf.approved is True and conf.resolution == "pending":
+                    res = "accept_incoming"
+                else:
+                    res = conf.resolution if conf else "pending"
                 # Ensure baseline existing value is recorded in EngineeringSpecification history
                 base_ver = existing_eq.document_version if existing_eq else 1
                 base_src = (existing_eq.source_document or "Verified Graph") if existing_eq else "Verified Graph"
+                in_doc_tag = payload.document_id[:8]
                 if res == "accept_incoming":
                     spec_statements.extend(
                         upsert_specification_statements(
-                            spec_id=f"SPEC-{ent.id}-{norm_k}-v{base_ver}",
+                            spec_id=f"SPEC-{ent.id}-{norm_k}-v{base_ver}-base",
                             equipment_id=ent.id,
                             spec_key=matched_key,
                             value=merged_specs[matched_key],
@@ -289,7 +318,7 @@ def confirm_ingestion(
                     effective_version = payload.document_version
                     spec_statements.extend(
                         upsert_specification_statements(
-                            spec_id=f"SPEC-{ent.id}-{norm_k}-v{payload.document_version}",
+                            spec_id=f"SPEC-{ent.id}-{norm_k}-v{payload.document_version}-{in_doc_tag}",
                             equipment_id=ent.id,
                             spec_key=matched_key,
                             value=in_val,
@@ -305,7 +334,7 @@ def confirm_ingestion(
                     # Keep existing value; never silently overwrite! Record incoming conflict in history
                     spec_statements.extend(
                         upsert_specification_statements(
-                            spec_id=f"SPEC-{ent.id}-{norm_k}-v{base_ver}",
+                            spec_id=f"SPEC-{ent.id}-{norm_k}-v{base_ver}-base",
                             equipment_id=ent.id,
                             spec_key=matched_key,
                             value=merged_specs[matched_key],
@@ -318,7 +347,7 @@ def confirm_ingestion(
                     )
                     spec_statements.extend(
                         upsert_specification_statements(
-                            spec_id=f"SPEC-{ent.id}-{norm_k}-v{payload.document_version}",
+                            spec_id=f"SPEC-{ent.id}-{norm_k}-v{payload.document_version}-{in_doc_tag}",
                             equipment_id=ent.id,
                             spec_key=matched_key,
                             value=in_val,
@@ -337,7 +366,7 @@ def confirm_ingestion(
                 effective_version = payload.document_version
                 spec_statements.extend(
                     upsert_specification_statements(
-                        spec_id=f"SPEC-{ent.id}-{norm_k}-v{payload.document_version}",
+                        spec_id=f"SPEC-{ent.id}-{norm_k}-v{payload.document_version}-{payload.document_id[:8]}",
                         equipment_id=ent.id,
                         spec_key=matched_key,
                         value=in_val,
@@ -433,6 +462,7 @@ def confirm_ingestion(
             mentioned_equipment_ids=mentioned_ids,
             workspace_id=workspace_id,
             processing_status="ingested",
+            document_version=payload.document_version,
         )
     )
 
