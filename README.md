@@ -437,6 +437,21 @@ npm --prefix frontend run dev -- --host 127.0.0.1 --port 5173
 
 > If port `8000` is already bound (`Address already in use`), check running processes (`lsof -i :8000`) or pass `--port 8001` and set `VITE_API_BASE_URL=http://127.0.0.1:8001`.
 
+### Production Single-Container Deployment (Render / Railway / Docker)
+
+A multi-stage [Dockerfile](file:///Users/diganttiwari/Documents/PlantGraph%20AI/Dockerfile) and Render blueprint ([render.yaml](file:///Users/diganttiwari/Documents/PlantGraph%20AI/render.yaml)) bundle the Vite frontend directly inside FastAPI (`./frontend/dist` served on the same origin, with `--workers 1` for embedded Relate thread safety and a persistent disk mounted at `/app/data`):
+
+```bash
+# Build & run locally with Docker (requires Docker Engine)
+docker build -t plantgraph-ai .
+docker run -p 8000:8000 -v $(pwd)/data:/app/data \
+  -e JWT_SECRET_KEY="$(openssl rand -hex 32)" \
+  -e GEMINI_API_KEY="$GEMINI_API_KEY" \
+  plantgraph-ai
+```
+
+On **Render**: push this repository to GitHub → **New → Blueprint** → connect repo (`render.yaml` automatically creates the Docker web service, `1 GB` persistent disk at `/app/data`, healthcheck on `/api/health`, and `JWT_SECRET_KEY`), then optionally paste `GEMINI_API_KEY` in Environment Settings.
+
 ---
 
 ## 28. Testing Instructions
@@ -444,7 +459,7 @@ npm --prefix frontend run dev -- --host 127.0.0.1 --port 5173
 Run the complete automated verification suite:
 
 ```bash
-# 1. Backend integration & unit test suite (35 tests using isolated Relate :memory: / temp dirs)
+# 1. Backend integration & unit test suite (36 tests using isolated Relate :memory: / temp dirs)
 backend/.venv/bin/pytest -v backend/tests/test_plantgraph_backend.py
 
 # 2. Targeted Enterprise Evidence, Health, Conflict & Judge Mode suite
@@ -455,7 +470,7 @@ npm --prefix frontend run build
 ```
 
 Latest verified test results in this workspace:
-- **Backend pytest**: `35 passed` (`backend/tests/test_plantgraph_backend.py`, including multi-source `(:Evidence)` provenance, explainable Cypher + Impact separation, Knowledge Health & Conflict resolution, Judge Mode 5 live scenarios, and Relate `SIGKILL` persistence recovery).
+- **Backend pytest**: `36 passed` (`backend/tests/test_plantgraph_backend.py`, including multi-source `(:Evidence)` provenance, explainable Cypher + Impact separation, Knowledge Health & Conflict resolution, Judge Mode 5 live scenarios, single-container SPA routing, and Relate `SIGKILL` persistence recovery).
 - **Frontend Vite build**: clean production bundle verified via `vite build`.
 - **Optional external dependency note**: Gemini live API calls, `tesseract`/`pytesseract` OCR fallback, and `http_poll` connector polling are tested with mocked/local fixtures when `GEMINI_API_KEY` or system `tesseract` binaries are absent; live `mqtt`/`opcua` brokers were not connected locally.
 

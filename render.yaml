@@ -1,0 +1,31 @@
+services:
+  - type: web
+    name: plantgraph-ai
+    runtime: docker
+    plan: starter
+    healthCheckPath: /api/health
+    disk:
+      name: plantgraph-data
+      mountPath: /app/data
+      sizeGB: 1
+    envVars:
+      - key: RELATE_STORAGE_MODE
+        value: file
+      - key: RELATE_DB_PATH
+        value: /app/data/plantgraph.rl
+      - key: CHECKPOINT_DB_PATH
+        value: /app/data/langgraph_checkpoints.db
+      - key: UPLOAD_DIR
+        value: /app/data/uploads
+      - key: SAMPLE_DATA_DIR
+        value: /app/sample_data
+      - key: JWT_SECRET_KEY
+        generateValue: true
+      - key: LLM_PROVIDER
+        value: gemini
+      - key: GEMINI_MODEL
+        value: gemini-2.5-flash
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: ENABLE_OCR
+        value: "true"

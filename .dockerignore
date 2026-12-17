@@ -1,0 +1,22 @@
+# Build context exclusions for single-container deployment
+.git
+.gitignore
+.env
+.env.local
+.pytest_cache
+backend/.venv
+backend/__pycache__
+**/__pycache__
+**/*.pyc
+frontend/node_modules
+frontend/dist
+frontend/.vite
+data/
+demo/
+journey/
+submission/
+PROMPTS_HISTORY.md
+*.mp4
+*.mp3
+*.m4a
+*.aiff

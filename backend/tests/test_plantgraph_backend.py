@@ -3074,3 +3074,38 @@ os.kill(os.getpid(), signal.SIGKILL)
     reopen = RelateClient(crash_db)
     rows = reopen.execute_read("MATCH (e:Equipment {id: 'P-999'}) RETURN e.name AS name")
     assert rows == [{"name": "Committed Pump"}]
+
+
+def test_spa_static_serving_and_fresh_store_init(tmp_path: Path, monkeypatch):
+    """Single-container deployment: fresh empty Relate store init returns /api/health=200 & SPA routes cleanly."""
+    fresh_db = tmp_path / "fresh_deploy.rl"
+    from app.database.relate_client import relate_client as singleton_client
+
+    monkeypatch.setattr(singleton_client, "db_path", fresh_db)
+    monkeypatch.setattr(settings, "relate_db_path", str(fresh_db))
+
+    # Same pre-boot init run in Dockerfile CMD
+    if not singleton_client.store_exists():
+        singleton_client.execute_write_batch([])
+
+    with TestClient(app) as client:
+        h = client.get("/api/health")
+        assert h.status_code == 200
+        assert h.json()["status"] == "connected"
+        assert h.json()["node_count"] == 0
+
+        # Unknown /api path must return JSON 404, not SPA HTML
+        missing_api = client.get("/api/does-not-exist")
+        assert missing_api.status_code == 404
+
+        docs = client.get("/docs")
+        assert docs.status_code == 200
+
+        # If frontend/dist is built, root & SPA fallback serve index.html
+        if (PROJECT_ROOT / "frontend" / "dist" / "index.html").is_file():
+            root_res = client.get("/")
+            assert root_res.status_code == 200
+            assert "text/html" in root_res.headers.get("content-type", "")
+            spa_res = client.get("/graph-explorer")
+            assert spa_res.status_code == 200
+            assert "text/html" in spa_res.headers.get("content-type", "")
