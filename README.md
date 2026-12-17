@@ -3,6 +3,8 @@
 **Industrial Intelligence through Connected Knowledge Graphs — Built with Relate Embedded Graph Database, LangGraph, FastAPI, Google Gemini, React Flow & Three.js**
 
 > Created for the **Relate by Neo4j Hackathon** (`relate` topic).
+>
+> **Live Demo:** https://plantgraph-ai.onrender.com — *Register any new account to open your isolated workspace, then click **Load Demo Dataset** on the Dashboard (or run **Judge Mode**).*
 
 ---
 
@@ -420,7 +422,18 @@ backend/.venv/bin/python -m backend.scripts.inspect_graph
 
 ## 27. How to Run the Application
 
-Run in two terminals from the repository root (`/Users/diganttiwari/Documents/PlantGraph AI`):
+### Live Hosted Demo (Fastest Way — No Local Setup Required)
+
+1. Open **https://plantgraph-ai.onrender.com** *(hosted on Render's free tier; if the container was idle, please allow ~30–50 seconds for the initial wake-up).*
+2. On the login screen, switch to **Register / Create Account** and sign up using **any** full name, email, and password (for example `judge@example.com` / `password123`). Every new account receives an isolated personal workspace starting empty (`0` equipment) to guarantee cross-user data isolation.
+3. Once signed in on the **Dashboard**, click **Load Demo Dataset** to seed the full synthetic industrial plant (`T-101`, `P-101`, `P-102`, `V-101`, `F-101`, `TK-201`, `P-201`, maintenance tickets, and engineering documents) directly into Relate.
+4. Click **Run Demo Investigation** on the Dashboard to launch the AI Assistant, or open **Judge Mode** in the left sidebar and click **Initialize Judge Sandbox** to execute all 5 benchmark scenarios live.
+
+---
+
+### Run Locally (Development Mode)
+
+Run in two terminals from the repository root (`PlantGraph AI/`):
 
 **Terminal 1 — FastAPI Backend:**
 ```bash
@@ -450,7 +463,7 @@ docker run -p 8000:8000 -v $(pwd)/data:/app/data \
   plantgraph-ai
 ```
 
-On **Render**: push this repository to GitHub → **New → Blueprint** → connect repo (`render.yaml` automatically creates the Docker web service, `1 GB` persistent disk at `/app/data`, healthcheck on `/api/health`, and `JWT_SECRET_KEY`), then optionally paste `GEMINI_API_KEY` in Environment Settings.
+On **Render**: push this repository to GitHub → **New → Blueprint** → connect repo (`render.yaml` configures a free-tier Docker web service with `healthCheckPath: /api/health` and auto-generated `JWT_SECRET_KEY`), then optionally paste `GEMINI_API_KEY` in **Environment Settings** (upgrade to a paid instance + persistent disk at `/app/data` if data must survive free-tier sleep restarts).
 
 ---
 
@@ -493,12 +506,12 @@ Latest verified test results in this workspace:
 
 ## 30. Demo Workflow
 
-1. **Register / Log In** on `AuthPage` (creates your isolated personal workspace).
-2. **Optional**: Switch to **Team & RBAC** (`TeamPage`), create a shared team workspace, invite a teammate as `viewer` or `reviewer`, or click **Seed Demo Plant Dataset** on the Dashboard.
+1. **Register / Log In** on `AuthPage` with any credentials (creates your isolated personal workspace).
+2. **Load Demo Data**: Click **Load Demo Dataset** on the **Dashboard** (or open **Team & RBAC** (`TeamPage`) to create a shared team workspace and invite collaborators as `viewer` / `reviewer`).
 3. **Upload Documents**: Upload a P&ID PDF, datasheet, or CSV batch in **Document Ingestion** or **Batch Review**, inspect extracted equipment, uncertain P&ID lines, and specification conflicts, then click **Approve & Commit to Relate**.
-4. **Explore 2D / 3D Graph**: Inspect connected equipment, lines, maintenance flags, and path highlights in **Graph Explorer**.
-5. **Stream Telemetry**: On **Telemetry** (`TelemetryPage`), ingest JSON/CSV sensor events or create threshold/z-score rules linked to `P-101`.
-6. **Ask AI Assistant**: Query equipment topology, maintenance history, HAZOP safeguards, document revisions, and telemetry alerts with cited evidence.
+4. **Explore 2D / 3D Graph**: Inspect connected equipment, lines, maintenance flags, and path highlights in **Graph Explorer** (`2D View` and `3D View`).
+5. **Knowledge Health & Telemetry**: Review database-derived gap metrics and revision contradictions in **Knowledge Health**, or ingest JSON/CSV sensor events in **Telemetry** (`TelemetryPage`).
+6. **Ask AI Assistant / Judge Mode**: Query equipment topology, failure impact, maintenance history, HAZOP safeguards, document revisions, and telemetry alerts across the **3-tab** response view (`Answer`, `Investigation`, `Evidence & Query`), or run the 5 live scenarios inside **Judge Mode**.
 
 ---
 
