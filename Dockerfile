@@ -23,7 +23,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     CHECKPOINT_DB_PATH=/app/data/langgraph_checkpoints.db \
     UPLOAD_DIR=/app/data/uploads \
     SAMPLE_DATA_DIR=/app/sample_data \
-    PORT=8000
+    PORT=7860
 
 # Optional local OCR binary so scanned P&ID fallback works out of the box if python libs are installed
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -38,9 +38,9 @@ COPY backend/ /app/backend/
 COPY sample_data/ /app/sample_data/
 COPY --from=frontend-builder /app/frontend/dist /app/frontend/dist
 
-RUN mkdir -p /app/data/uploads
+RUN mkdir -p /app/data/uploads && chmod -R 777 /app/data
 
-EXPOSE 8000
+EXPOSE 7860
 
-# Ensure persistent Relate store exists on fresh volume mount, optionally seed demo plant, and run single worker for embedded Relate safety
-CMD ["sh", "-c", "mkdir -p /app/data/uploads && python -c \"from app.database.relate_client import relate_client; relate_client.execute_write_batch([]) if not relate_client.store_exists() else None\" && uvicorn app.main:app --app-dir /app/backend --host 0.0.0.0 --port ${PORT:-8000} --workers 1"]
+# Ensure persistent Relate store exists (seeded on fresh ephemeral disk) and run single worker for embedded Relate safety
+CMD ["sh", "-c", "mkdir -p /app/data/uploads && python -c \"from app.database.relate_client import relate_client; from scripts.seed_dataset import seed_database; seed_database() if not relate_client.store_exists() else None\" && uvicorn app.main:app --app-dir /app/backend --host 0.0.0.0 --port ${PORT:-7860} --workers 1"]
